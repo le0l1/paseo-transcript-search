@@ -429,6 +429,7 @@ export function providerLabel(provider: string): string {
 
 const PROVIDER_LABELS: Record<string, string> = {
   agy: "Antigravity",
+  antigravity: "Antigravity",
   claude: "Claude",
   codex: "Codex",
   cursor: "Cursor",

@@ -245,6 +245,7 @@ export function classifyLine(raw: string, provider: string): Extracted | null {
   if (!isRecord(parsed)) return null;
   switch (provider) {
     case "agy":
+    case "antigravity":
       return classifyAgy(parsed);
     case "claude":
       return classifyClaude(parsed);

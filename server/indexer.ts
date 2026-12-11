@@ -89,6 +89,7 @@ interface Statements {
   selectFiles: StatementSync;
   selectFileByPath: StatementSync;
   insertFile: StatementSync;
+  updateFileOwner: StatementSync;
   resetFile: StatementSync;
   progress: StatementSync;
   finishFile: StatementSync;
@@ -144,6 +145,7 @@ function prepare(db: IndexHandle["db"]): Statements {
     selectFiles: db.prepare("SELECT * FROM files"),
     selectFileByPath: db.prepare("SELECT * FROM files WHERE path = ?"),
     insertFile: db.prepare("INSERT INTO files (path, agent_id, provider, kind) VALUES (?, ?, ?, ?)"),
+    updateFileOwner: db.prepare("UPDATE files SET agent_id = ?, provider = ? WHERE id = ?"),
     resetFile: db.prepare(
       "UPDATE files SET byte_offset = 0, line_count = 0, chunk_count = 0, indexed_at = NULL, error = NULL WHERE id = ?",
     ),
@@ -273,6 +275,11 @@ export async function stopIndexer(): Promise<void> {
   closeIndex(handle);
   handle = null;
   statements = null;
+  opened = false;
+  stopping = false;
+  rerunRequested = false;
+  lastRunStartedAt = 0;
+  stale = true;
 }
 
 async function runOnce(reason: string): Promise<void> {
@@ -344,15 +351,23 @@ async function runOnce(reason: string): Promise<void> {
       rows.set(file.path, row);
       filesInserted = true;
     }
+    const ownerChanged = row.agent_id !== file.agentId || row.provider !== file.provider;
+    if (ownerChanged) {
+      sql.updateFileOwner.run(file.agentId, file.provider, row.id);
+      row.agent_id = file.agentId;
+      row.provider = file.provider;
+      filesInserted = true;
+    }
     const settled = row.indexed_at !== null && row.error === null;
-    if (settled && row.size === size && row.mtime_ms === mtimeMs) continue;
+    if (!ownerChanged && settled && row.size === size && row.mtime_ms === mtimeMs) continue;
     if (isAgyFtsPath(file.path)) {
-      jobs.push({ file, row, size, mtimeMs, headHash: "", rebuild: row.byte_offset > 0 });
+      jobs.push({ file, row, size, mtimeMs, headHash: "", rebuild: ownerChanged || row.byte_offset > 0 });
       continue;
     }
     const headHash = await hashHead(file.path, size);
     const rebuild =
-      row.byte_offset > 0 && (size < row.byte_offset || (row.head_hash !== "" && headHash !== row.head_hash));
+      ownerChanged ||
+      (row.byte_offset > 0 && (size < row.byte_offset || (row.head_hash !== "" && headHash !== row.head_hash)));
     jobs.push({ file, row, size, mtimeMs, headHash, rebuild });
   }
   rows.clear();
@@ -483,6 +498,7 @@ function mightHoldMessage(line: string, provider: string): boolean {
       // Codex also mirrors each message into event_msg records; response_item is the canonical one.
       return line.includes('"response_item"');
     case "agy":
+    case "antigravity":
       return line.includes('"USER_INPUT"') || line.includes('"USER_EXPLICIT"') || line.includes('"PLANNER_RESPONSE"');
     default:
       return true;

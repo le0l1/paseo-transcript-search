@@ -12,7 +12,7 @@ import type {
 } from "../shared/contracts";
 import { AGENT_STATUSES } from "../shared/contracts";
 import { type PeriodMode, parseTime, periodCutoffMs } from "../shared/model";
-import { clearAgyCache, loadAgyAgentRecords } from "./agy";
+import { clearAgyCache } from "./agy";
 import { paseoHome } from "./paseo-home";
 import { resolveTranscripts } from "./transcripts";
 
@@ -234,8 +234,6 @@ export async function loadAgentRecords(): Promise<AgentRecord[]> {
   for (const path of [...agentFiles.keys()]) {
     if (!seen.has(path)) agentFiles.delete(path);
   }
-  const agyRecords = await loadAgyAgentRecords();
-  if (agyRecords.length > 0) records.push(...agyRecords);
   const map = new Map(records.map((record) => [record.id, record] as const));
   cachedAgentRecords = { at: Date.now(), list: records, map };
   return records;

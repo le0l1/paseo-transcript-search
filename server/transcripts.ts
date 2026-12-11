@@ -3,7 +3,7 @@ import { readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
 import type { TranscriptReason } from "../shared/contracts";
-import { agyConversationId, agyFtsPath, agyTranscriptPath, getAgyFtsConversationIds } from "./agy";
+import { agyFtsPathForId, agyTranscriptPathForId, extractAgyConversationId, getAgyFtsConversationIds } from "./agy";
 import type { AgentRecord } from "./census";
 
 /**
@@ -259,11 +259,13 @@ async function resolveByHandle(record: AgentRecord): Promise<TranscriptResolutio
 }
 
 async function resolveAgy(record: AgentRecord): Promise<TranscriptResolution> {
-  const path = agyTranscriptPath(record.id);
+  const conversationId = extractAgyConversationId(record);
+  if (!conversationId) return { files: [], reason: "no-session" };
+  const path = agyTranscriptPathForId(conversationId);
   if (await isFile(path)) return { files: [{ path, kind: "main" }] };
   const ftsIds = await getAgyFtsConversationIds();
-  if (ftsIds.has(agyConversationId(record.id))) {
-    return { files: [{ path: agyFtsPath(record.id), kind: "main" }] };
+  if (ftsIds.has(conversationId)) {
+    return { files: [{ path: agyFtsPathForId(conversationId), kind: "main" }] };
   }
   return { files: [], reason: "file-missing" };
 }
@@ -271,6 +273,7 @@ async function resolveAgy(record: AgentRecord): Promise<TranscriptResolution> {
 async function resolveUncached(record: AgentRecord): Promise<TranscriptResolution> {
   switch (record.provider) {
     case "agy":
+    case "antigravity":
       return resolveAgy(record);
     case "claude":
       return resolveClaude(record);

@@ -43,6 +43,10 @@ export function agyTranscriptPath(agentId: string): string {
   return join(agyDataDir(), "brain", id, ".system_generated", "logs", "transcript.jsonl");
 }
 
+export function agyTranscriptPathForId(conversationId: string): string {
+  return join(agyDataDir(), "brain", conversationId, ".system_generated", "logs", "transcript.jsonl");
+}
+
 export function isAgyFtsPath(path: string): boolean {
   return path.startsWith(AGY_FTS_PREFIX);
 }
@@ -51,8 +55,45 @@ export function agyFtsPath(agentId: string): string {
   return `${AGY_FTS_PREFIX}${agyConversationId(agentId)}`;
 }
 
+export function agyFtsPathForId(conversationId: string): string {
+  return `${AGY_FTS_PREFIX}${conversationId}`;
+}
+
 export function agyFtsConversationId(path: string): string {
   return path.startsWith(AGY_FTS_PREFIX) ? path.slice(AGY_FTS_PREFIX.length) : path;
+}
+
+function parseAgyHandle(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  let value = raw.trim();
+  if (!value) return null;
+  if (value.startsWith("plugin:")) value = value.slice("plugin:".length).trim();
+  if (!value) return null;
+  if (value.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(value) as {
+        data?: { sessionId?: unknown; conversationId?: unknown };
+        sessionId?: unknown;
+        conversationId?: unknown;
+      };
+      const candidate =
+        parsed?.data?.sessionId ?? parsed?.data?.conversationId ?? parsed?.sessionId ?? parsed?.conversationId;
+      return typeof candidate === "string" && candidate.trim() ? candidate.trim() : null;
+    } catch {
+      return null;
+    }
+  }
+  return value;
+}
+
+export function extractAgyConversationId(
+  record: Pick<AgentRecord, "id" | "provider" | "persistence">,
+): string | null {
+  if (record.id.startsWith(AGY_ID_PREFIX)) return record.id.slice(AGY_ID_PREFIX.length);
+  if (record.provider === "antigravity") {
+    return parseAgyHandle(record.persistence?.sessionId) ?? parseAgyHandle(record.persistence?.nativeHandle);
+  }
+  return null;
 }
 
 /** Parses `workspace_uris` JSON array (e.g. `["file:///Users/..."]`) into a local directory path. */

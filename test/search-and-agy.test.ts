@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, it } from "node:test";
 
-import { clearAgyCache, loadAgyAgentRecords, parseAgyWorkspaceCwd } from "../server/agy";
+import { clearAgyCache, extractAgyConversationId, loadAgyAgentRecords, parseAgyWorkspaceCwd } from "../server/agy";
 import { type AgentRecord, buildCensus, clearCensusCaches } from "../server/census";
 import { excerptForAgent, readFileExcerpt } from "../server/excerpt";
 import { buildMatchExpression, preprocessFtsText, tokenizeQuery } from "../server/fts-query";
@@ -271,12 +271,15 @@ describe("Fast excerpt seeking with byteOffset and fallback", () => {
 });
 
 describe("AGY conversations_fts historical fallback", () => {
-  it("indexes, searches, and previews AGY sessions without transcript.jsonl on disk", async () => {
+  it("indexes, searches, and previews Paseo antigravity sessions without transcript.jsonl on disk", async () => {
     const dir = makeTempDir("ts-agy-fts-");
     const paseoDir = makeTempDir("ts-paseo-");
     process.env.ANTIGRAVITY_DATA_DIR = dir;
     process.env.PASEO_HOME = paseoDir;
     process.env.PASEO_AGENTS_HISTORY_DB = join(dir, "search.sqlite");
+
+    const nowIso = new Date().toISOString();
+    const paseoId = "22222222-2222-4222-8222-222222222222";
 
     const db = new DatabaseSync(join(dir, "conversation_summaries.db"));
     db.exec(`
@@ -299,11 +302,20 @@ describe("AGY conversations_fts historical fallback", () => {
     db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)").run(
       "hist-1",
       "历史会话搜索",
-      "2026-12-11 04:00:00+00:00",
+      nowIso,
       '["file:///Users/test/repo"]',
       "CASCADE_RUN_STATUS_IDLE",
       "",
-      "2026-12-11 03:59:00+00:00",
+      nowIso,
+    );
+    db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      "external-only-999",
+      "External Only",
+      nowIso,
+      '["file:///Users/test/repo"]',
+      "CASCADE_RUN_STATUS_IDLE",
+      "",
+      nowIso,
     );
     db.prepare("INSERT INTO conversations_fts (conversation_id, chunk_index, user_body, agent_body) VALUES (?, ?, ?, ?)").run(
       "hist-1",
@@ -319,12 +331,33 @@ describe("AGY conversations_fts historical fallback", () => {
     );
     db.close();
 
-    // 1. Census marks it searchable even without brain/hist-1/.../transcript.jsonl
+    const agentDir = join(paseoDir, "agents", "slot-1");
+    mkdirSync(agentDir, { recursive: true });
+    writeFileSync(
+      join(agentDir, `${paseoId}.json`),
+      JSON.stringify({
+        id: paseoId,
+        provider: "antigravity",
+        cwd: "/Users/test/repo",
+        createdAt: nowIso,
+        lastActivityAt: nowIso,
+        title: "历史会话搜索",
+        persistence: {
+          provider: "antigravity",
+          sessionId: 'plugin:{"version":1,"data":{"sessionId":"hist-1"}}',
+        },
+      }),
+      "utf8",
+    );
+
+    // 1. Census includes only Paseo-managed sessions (no external agy:*), and marks antigravity searchable via conversations_fts
     const census = await buildCensus();
-    const agent = census.agents.find((a) => a.id === "agy:hist-1");
-    assert.ok(agent);
-    assert.equal(agent.transcript.searchable, true);
-    assert.equal(agent.transcript.fileCount, 1);
+    assert.deepEqual(
+      census.agents.map((a) => a.id),
+      [paseoId],
+    );
+    assert.equal(census.agents[0]?.transcript.searchable, true);
+    assert.equal(census.agents[0]?.transcript.fileCount, 1);
 
     // 2. Indexer indexes the virtual agy-fts:// source and rankedSearch hits it
     requestSync("test");
@@ -332,7 +365,7 @@ describe("AGY conversations_fts historical fallback", () => {
       await new Promise((r) => setTimeout(r, 25));
       const handle = getIndexHandle();
       if (handle) {
-        const row = handle.db.prepare("SELECT indexed_at FROM files WHERE agent_id = 'agy:hist-1'").get() as
+        const row = handle.db.prepare("SELECT indexed_at FROM files WHERE agent_id = ?").get(paseoId) as
           | { indexed_at: string | null }
           | undefined;
         if (row?.indexed_at) break;
@@ -341,10 +374,10 @@ describe("AGY conversations_fts historical fallback", () => {
     const handle = getIndexHandle();
     assert.ok(handle);
     const records = new Map<string, AgentRecord>([
-      ["agy:hist-1", { id: "agy:hist-1", provider: "agy", cwd: "/Users/test/repo", createdAt: "2026-12-11T03:59:00.000Z" }],
+      [paseoId, { id: paseoId, provider: "antigravity", cwd: "/Users/test/repo", createdAt: nowIso }],
     ]);
     const searchRes = rankedSearch(
-      { query: "微前端", mode: "ranked", regex: false, caseSensitive: false, agentIds: ["agy:hist-1"], perAgentLimit: 3 },
+      { query: "微前端", mode: "ranked", regex: false, caseSensitive: false, agentIds: [paseoId], perAgentLimit: 3 },
       handle,
       records,
     );
@@ -352,7 +385,7 @@ describe("AGY conversations_fts historical fallback", () => {
     assert.equal(searchRes.matches[0]?.snippets[0]?.match, "微前端");
 
     // 3. Excerpt preview reads cleanly from conversations_fts
-    const excerpt = await excerptForAgent("agy:hist-1", undefined, { lineNumber: 1, radius: 2, query: "微前端" });
+    const excerpt = await excerptForAgent(paseoId, undefined, { lineNumber: 1, radius: 2, query: "微前端" });
     assert.equal(excerpt.target, 0);
     assert.ok(excerpt.messages.some((m) => m.text.includes("微前端路由")));
     assert.ok(excerpt.messages.some((m) => m.text.includes("qiankun")));
@@ -369,7 +402,7 @@ describe("AGY conversations_fts historical fallback", () => {
     assert.equal(allRes.searchedAgents, 1);
     assert.deepEqual(allRes.unsearchableAgents, []);
     assert.equal(allRes.matches.length, 1);
-    assert.equal(allRes.matches[0]?.agentId, "agy:hist-1");
+    assert.equal(allRes.matches[0]?.agentId, paseoId);
 
     await stopIndexer();
   });
@@ -384,8 +417,104 @@ describe("AGY conversations_fts historical fallback", () => {
     const recentIso = new Date(now - 2 * 24 * 60 * 60 * 1000).toISOString();
     const oldIso = new Date(now - 30 * 24 * 60 * 60 * 1000).toISOString();
 
-    const db = new DatabaseSync(join(dir, "conversation_summaries.db"));
-    db.exec(`
+    const agentDir = join(paseoDir, "agents", "slot-1");
+    mkdirSync(agentDir, { recursive: true });
+    writeFileSync(
+      join(agentDir, "recent-1.json"),
+      JSON.stringify({
+        id: "recent-1",
+        provider: "antigravity",
+        cwd: "/Users/test/repo",
+        createdAt: recentIso,
+        lastActivityAt: recentIso,
+        title: "Recent Session",
+      }),
+      "utf8",
+    );
+    writeFileSync(
+      join(agentDir, "old-1.json"),
+      JSON.stringify({
+        id: "old-1",
+        provider: "antigravity",
+        cwd: "/Users/test/repo",
+        createdAt: oldIso,
+        lastActivityAt: oldIso,
+        title: "Old Session",
+      }),
+      "utf8",
+    );
+
+    const weekCensus = await buildCensus({ period: "7d" });
+    assert.deepEqual(
+      weekCensus.agents.map((a) => a.id),
+      ["recent-1"],
+    );
+
+    const allCensus = await buildCensus({ period: "all" });
+    assert.equal(allCensus.agents.length, 2);
+
+    const defaultCensus = await buildCensus();
+    assert.equal(defaultCensus.agents.length, 2);
+  });
+});
+
+describe("Paseo antigravity ownership migration & Paseo-only census", () => {
+  it("extracts conversation IDs from plugin wrappers and plain strings", () => {
+    assert.equal(
+      extractAgyConversationId({
+        id: "paseo-uuid-1",
+        provider: "antigravity",
+        persistence: { sessionId: 'plugin:{"version":1,"data":{"sessionId":"conv-111"}}' },
+      }),
+      "conv-111",
+    );
+    assert.equal(
+      extractAgyConversationId({
+        id: "paseo-uuid-2",
+        provider: "antigravity",
+        persistence: { sessionId: 'plugin:{"version":1,"data":{"conversationId":"conv-222"}}' },
+      }),
+      "conv-222",
+    );
+    assert.equal(
+      extractAgyConversationId({
+        id: "paseo-uuid-3",
+        provider: "antigravity",
+        persistence: { nativeHandle: "  conv-333  " },
+      }),
+      "conv-333",
+    );
+    assert.equal(
+      extractAgyConversationId({
+        id: "agy:conv-444",
+        provider: "agy",
+      }),
+      "conv-444",
+    );
+    assert.equal(
+      extractAgyConversationId({
+        id: "paseo-claude",
+        provider: "claude",
+        persistence: { sessionId: "abc" },
+      }),
+      null,
+    );
+  });
+
+  it("excludes external AGY DB rows from census and migrates index ownership to Paseo UUID", async () => {
+    const dir = makeTempDir("ts-dedupe-agy-");
+    const paseoDir = makeTempDir("ts-dedupe-paseo-");
+    process.env.ANTIGRAVITY_DATA_DIR = dir;
+    process.env.PASEO_HOME = paseoDir;
+    process.env.PASEO_AGENTS_HISTORY_DB = join(dir, "search.sqlite");
+
+    const nowIso = new Date().toISOString();
+    const convId = "conv-shared-123";
+    const paseoId = "11111111-1111-4111-8111-111111111111";
+
+    // Create AGY DB with conv-shared-123 and an unrelated external AGY session conv-ext-456
+    const agyDb = new DatabaseSync(join(dir, "conversation_summaries.db"));
+    agyDb.exec(`
       CREATE TABLE conversation_summaries (
         conversation_id TEXT PRIMARY KEY,
         title TEXT NOT NULL DEFAULT '',
@@ -395,37 +524,124 @@ describe("AGY conversations_fts historical fallback", () => {
         parent_conversation_id TEXT NOT NULL DEFAULT '',
         last_user_input_time TEXT NOT NULL
       );
+      CREATE VIRTUAL TABLE conversations_fts USING fts5(
+        conversation_id UNINDEXED,
+        chunk_index UNINDEXED,
+        user_body,
+        agent_body
+      );
     `);
-    db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)").run(
-      "recent-1",
-      "Recent Session",
-      recentIso,
+    agyDb.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      convId,
+      "Shared Antigravity Session",
+      nowIso,
       '["file:///Users/test/repo"]',
       "CASCADE_RUN_STATUS_IDLE",
       "",
-      recentIso,
+      nowIso,
     );
-    db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)").run(
-      "old-1",
-      "Old Session",
-      oldIso,
+    agyDb.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      "conv-ext-456",
+      "External Only Session",
+      nowIso,
       '["file:///Users/test/repo"]',
       "CASCADE_RUN_STATUS_IDLE",
       "",
-      oldIso,
+      nowIso,
     );
-    db.close();
+    agyDb.prepare("INSERT INTO conversations_fts (conversation_id, chunk_index, user_body, agent_body) VALUES (?, ?, ?, ?)").run(
+      convId,
+      0,
+      "优化 Paseo Antigravity 去重逻辑",
+      "已完成去重与索引迁移。",
+    );
+    agyDb.close();
 
-    const weekCensus = await buildCensus({ period: "7d" });
-    assert.deepEqual(
-      weekCensus.agents.map((a) => a.id),
-      ["agy:recent-1"],
+    // Pre-populate index as if agy:<convId> previously owned agy-fts://<convId>
+    const opened = openIndex();
+    assert.equal(opened.ok, true);
+    if (!opened.ok) return;
+    opened.handle.db
+      .prepare(
+        "INSERT INTO files (id, path, agent_id, provider, kind, size, mtime_ms, head_hash, byte_offset, line_count, chunk_count, indexed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        1,
+        `agy-fts://${convId}`,
+        `agy:${convId}`,
+        "agy",
+        "main",
+        1,
+        Date.parse(nowIso),
+        "",
+        1,
+        1,
+        1,
+        nowIso,
+      );
+    opened.handle.db
+      .prepare("INSERT INTO chunks (text, raw_text, agent_id, file_id, line, byte_offset, role, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(
+        preprocessFtsText("优化 Paseo Antigravity 去重逻辑"),
+        "优化 Paseo Antigravity 去重逻辑",
+        `agy:${convId}`,
+        1,
+        1,
+        0,
+        "user",
+        null,
+      );
+    closeIndex(opened.handle);
+
+    // Create Paseo antigravity agent record claiming conv-shared-123
+    const agentDir = join(paseoDir, "agents", "slot-1");
+    mkdirSync(agentDir, { recursive: true });
+    writeFileSync(
+      join(agentDir, `${paseoId}.json`),
+      JSON.stringify({
+        id: paseoId,
+        provider: "antigravity",
+        cwd: "/Users/test/repo",
+        createdAt: nowIso,
+        lastActivityAt: nowIso,
+        title: "Shared Antigravity Session",
+        persistence: {
+          provider: "antigravity",
+          sessionId: `plugin:${JSON.stringify({ version: 1, data: { conversationId: convId } })}`,
+        },
+      }),
+      "utf8",
     );
 
-    const allCensus = await buildCensus({ period: "all" });
-    assert.equal(allCensus.agents.length, 2);
+    // 1. Census keeps ONLY Paseo-managed sessions (no external agy:* sessions)
+    const census = await buildCensus();
+    const ids = census.agents.map((a) => a.id);
+    assert.deepEqual(ids, [paseoId]);
+    assert.equal(census.agents[0]?.transcript.searchable, true);
 
-    const defaultCensus = await buildCensus();
-    assert.equal(defaultCensus.agents.length, 2);
+    // 2. Indexer migrates ownership of agy-fts://<convId> to paseoId
+    requestSync("dedupe-test");
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+      const handle = getIndexHandle();
+      if (handle) {
+        const row = handle.db.prepare("SELECT agent_id FROM files WHERE path = ?").get(`agy-fts://${convId}`) as
+          | { agent_id: string }
+          | undefined;
+        if (row?.agent_id === paseoId) break;
+      }
+    }
+
+    const searchRes = await runSearch({
+      query: "去重逻辑",
+      mode: "ranked",
+      regex: false,
+      caseSensitive: false,
+      perAgentLimit: 3,
+    });
+    assert.equal(searchRes.matches.length, 1);
+    assert.equal(searchRes.matches[0]?.agentId, paseoId);
+
+    await stopIndexer();
   });
 });
