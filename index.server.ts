@@ -19,9 +19,13 @@ export default function contribute(server: PluginServerContext) {
     await restoreArchivedAgent(agentId, paseo);
     return { agentId };
   });
-  server.handle(listHistory, async () => {
-    const census = await buildCensus();
-    // Literal search needs no index. Ranked search requests its own sync on demand.
+  server.handle(listHistory, async (input) => {
+    const startedAt = Date.now();
+    const period = input?.period ?? "all";
+    const census = await buildCensus({ period });
+    console.log(
+      `[agents-history] list period=${period} agents=${census.agents.length} durationMs=${Date.now() - startedAt}`,
+    );
     return census;
   });
   server.handle(searchHistory, (input) => runSearch(input));

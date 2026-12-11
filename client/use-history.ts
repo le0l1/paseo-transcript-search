@@ -1,8 +1,9 @@
-import { useQueries } from "@tanstack/react-query";
+import { keepPreviousData, useQueries } from "@tanstack/react-query";
 import { useHosts } from "@getpaseo/plugin/client";
 import { useSyncExternalStore } from "react";
 import { listHistory } from "../shared/contracts";
 import { scopeHistory } from "../shared/host-model";
+import type { PeriodMode } from "../shared/model";
 import { federation, hostAvailability, rpcForHost } from "./federation";
 
 /** A host whose history is missing or old, and why. */
@@ -18,16 +19,19 @@ export function describeIssue(issue: HostIssue): string {
   }
 }
 
-export function historyQueryKey(hostId: string) { return ["agents-history", "list", hostId] as const; }
+export function historyQueryKey(hostId: string, period: PeriodMode = "all") {
+  return ["agents-history", "list", hostId, period] as const;
+}
 
-export function useHistory() {
+export function useHistory(period: PeriodMode = "7d") {
   const inventory = useHosts();
   useSyncExternalStore(federation.subscribe, federation.snapshot, federation.snapshot);
   const hosts = hostAvailability(inventory);
   const ready = hosts.filter(host => host.ready);
   const queries = useQueries({ queries: ready.map(host => ({
-    queryKey: [...historyQueryKey(host.serverId), host.generation],
-    queryFn: () => rpcForHost(host.serverId)(listHistory, {}),
+    queryKey: [...historyQueryKey(host.serverId, period), host.generation],
+    queryFn: () => rpcForHost(host.serverId)(listHistory, { period }),
+    placeholderData: keepPreviousData,
     refetchInterval: 30_000,
     retry: 1,
   })) });

@@ -106,7 +106,11 @@ export async function runSearch(input: SearchInput, externalSignal?: AbortSignal
   inflight.set(key, { controller });
   active += 1;
   try {
-    return await dispatch(input, controller.signal);
+    const result = await dispatch(input, controller.signal);
+    console.log(
+      `${LOG_PREFIX} search mode=${result.mode ?? input.mode} len=${input.query.length} scope=${input.agentIds?.length ?? "all"} matches=${result.matches.length} durationMs=${result.durationMs}`,
+    );
+    return result;
   } finally {
     externalSignal?.removeEventListener("abort", cancel);
     active -= 1;

@@ -82,9 +82,13 @@ export const AgentSummarySchema = z.object({
 });
 export type AgentSummary = z.infer<typeof AgentSummarySchema>;
 
+export const PeriodModeSchema = z.enum(["24h", "7d", "30d", "90d", "all"]);
+
 export const listHistory = defineRpc({
   name: "agents-history.list",
-  input: z.object({}),
+  input: z.object({
+    period: PeriodModeSchema.optional(),
+  }),
   output: z.object({
     projects: z.array(ProjectSummarySchema),
     workspaces: z.array(WorkspaceSummarySchema),

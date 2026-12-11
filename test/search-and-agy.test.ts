@@ -373,4 +373,59 @@ describe("AGY conversations_fts historical fallback", () => {
 
     await stopIndexer();
   });
+
+  it("filters buildCensus by period while keeping full census cached", async () => {
+    const dir = makeTempDir("ts-period-");
+    const paseoDir = makeTempDir("ts-paseo-period-");
+    process.env.ANTIGRAVITY_DATA_DIR = dir;
+    process.env.PASEO_HOME = paseoDir;
+
+    const now = Date.now();
+    const recentIso = new Date(now - 2 * 24 * 60 * 60 * 1000).toISOString();
+    const oldIso = new Date(now - 30 * 24 * 60 * 60 * 1000).toISOString();
+
+    const db = new DatabaseSync(join(dir, "conversation_summaries.db"));
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        last_modified_time TEXT NOT NULL,
+        workspace_uris TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT '',
+        parent_conversation_id TEXT NOT NULL DEFAULT '',
+        last_user_input_time TEXT NOT NULL
+      );
+    `);
+    db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      "recent-1",
+      "Recent Session",
+      recentIso,
+      '["file:///Users/test/repo"]',
+      "CASCADE_RUN_STATUS_IDLE",
+      "",
+      recentIso,
+    );
+    db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      "old-1",
+      "Old Session",
+      oldIso,
+      '["file:///Users/test/repo"]',
+      "CASCADE_RUN_STATUS_IDLE",
+      "",
+      oldIso,
+    );
+    db.close();
+
+    const weekCensus = await buildCensus({ period: "7d" });
+    assert.deepEqual(
+      weekCensus.agents.map((a) => a.id),
+      ["agy:recent-1"],
+    );
+
+    const allCensus = await buildCensus({ period: "all" });
+    assert.equal(allCensus.agents.length, 2);
+
+    const defaultCensus = await buildCensus();
+    assert.equal(defaultCensus.agents.length, 2);
+  });
 });

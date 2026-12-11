@@ -11,6 +11,7 @@ import type {
   listHistory,
 } from "../shared/contracts";
 import { AGENT_STATUSES } from "../shared/contracts";
+import { type PeriodMode, parseTime, periodCutoffMs } from "../shared/model";
 import { clearAgyCache, loadAgyAgentRecords } from "./agy";
 import { paseoHome } from "./paseo-home";
 import { resolveTranscripts } from "./transcripts";
@@ -348,42 +349,70 @@ export function resolveWorkspace(record: AgentRecord, lookup: WorkspaceLookup): 
   return lookup.byCwd.get(normalizeCwd(record.cwd)) ?? null;
 }
 
-export async function buildCensus(): Promise<RpcOutput<typeof listHistory>> {
+export async function buildCensus(options?: { period?: PeriodMode }): Promise<RpcOutput<typeof listHistory>> {
+  let full: RpcOutput<typeof listHistory>;
   if (cachedCensus && Date.now() - cachedCensus.at < BUILD_CENSUS_TTL_MS) {
-    return cachedCensus.value;
-  }
-  const { workspaces: workspaceRecords, projects: projectRecords, agents: agentRecords } =
-    await loadCensusRecords();
-  const lookup = buildWorkspaceLookup(workspaceRecords);
+    full = cachedCensus.value;
+  } else {
+    const { workspaces: workspaceRecords, projects: projectRecords, agents: agentRecords } =
+      await loadCensusRecords();
+    const lookup = buildWorkspaceLookup(workspaceRecords);
 
-  const agents = await mapWithConcurrency(agentRecords, RESOLVE_CONCURRENCY, async (record) => {
-    const workspaceId = resolveWorkspace(record, lookup)?.workspaceId ?? null;
-    const resolution = await resolveTranscripts(record);
-    const summary: AgentSummary = {
-      id: record.id,
-      workspaceId,
-      provider: record.provider,
-      title: record.title ?? null,
-      status: normalizeStatus(record.lastStatus),
-      archivedAt: record.archivedAt ?? null,
-      createdAt: record.createdAt,
-      lastActivityAt: record.lastActivityAt ?? record.updatedAt ?? null,
-      model: record.config?.model ?? record.runtimeInfo?.model ?? null,
-      transcript: {
-        searchable: resolution.files.length > 0,
-        ...(resolution.reason ? { reason: resolution.reason } : {}),
-        fileCount: resolution.files.length,
-      },
+    const agents = await mapWithConcurrency(agentRecords, RESOLVE_CONCURRENCY, async (record) => {
+      const workspaceId = resolveWorkspace(record, lookup)?.workspaceId ?? null;
+      const resolution = await resolveTranscripts(record);
+      const summary: AgentSummary = {
+        id: record.id,
+        workspaceId,
+        provider: record.provider,
+        title: record.title ?? null,
+        status: normalizeStatus(record.lastStatus),
+        archivedAt: record.archivedAt ?? null,
+        createdAt: record.createdAt,
+        lastActivityAt: record.lastActivityAt ?? record.updatedAt ?? null,
+        model: record.config?.model ?? record.runtimeInfo?.model ?? null,
+        transcript: {
+          searchable: resolution.files.length > 0,
+          ...(resolution.reason ? { reason: resolution.reason } : {}),
+          fileCount: resolution.files.length,
+        },
+      };
+      return summary;
+    });
+
+    full = {
+      projects: projectRecords.map(toProjectSummary),
+      workspaces: workspaceRecords.map(toWorkspaceSummary),
+      agents,
+      generatedAt: new Date().toISOString(),
     };
-    return summary;
-  });
+    cachedCensus = { at: Date.now(), value: full };
+  }
 
-  const value: RpcOutput<typeof listHistory> = {
-    projects: projectRecords.map(toProjectSummary),
-    workspaces: workspaceRecords.map(toWorkspaceSummary),
+  const period = options?.period ?? "all";
+  const cutoff = periodCutoffMs(period);
+  if (cutoff === null) return full;
+
+  const agents = full.agents.filter(
+    (agent) => Math.max(parseTime(agent.lastActivityAt), parseTime(agent.createdAt)) >= cutoff,
+  );
+  const usedWorkspaceIds = new Set<string>();
+  for (const agent of agents) {
+    if (agent.workspaceId) usedWorkspaceIds.add(agent.workspaceId);
+  }
+  const workspaces = full.workspaces.filter(
+    (workspace) => usedWorkspaceIds.has(workspace.workspaceId) || !workspace.archivedAt,
+  );
+  const usedProjectIds = new Set<string>();
+  for (const workspace of workspaces) {
+    if (workspace.projectId) usedProjectIds.add(workspace.projectId);
+  }
+  const projects = full.projects.filter((project) => usedProjectIds.has(project.projectId));
+
+  return {
+    projects,
+    workspaces,
     agents,
-    generatedAt: new Date().toISOString(),
+    generatedAt: full.generatedAt,
   };
-  cachedCensus = { at: Date.now(), value };
-  return value;
 }

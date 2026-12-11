@@ -62,6 +62,11 @@ const PERIOD_WINDOW_MS: Record<PeriodMode, number | null> = {
   all: null,
 };
 
+export function periodCutoffMs(period: PeriodMode, nowMs = Date.now()): number | null {
+  const window = PERIOD_WINDOW_MS[period];
+  return window === null ? null : nowMs - window;
+}
+
 export interface HistoryFilters {
   query: string;
   archived: ArchivedMode;
@@ -84,7 +89,7 @@ export const EMPTY_FILTERS: HistoryFilters = {
   providers: new Set(),
   projectIds: new Set(),
   labels: new Set(),
-  period: "all",
+  period: "7d",
   ranked: true,
   regex: false,
   caseSensitive: false,

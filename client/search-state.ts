@@ -32,7 +32,7 @@ export function useSearchState(initialQuery: string | undefined, nowMs: number) 
   const [cursor, setCursorState] = useState<Cursor | null>(() => persisted.cursor);
   const setCursor = useCallback((next: Cursor | null) => { persisted.cursor = next; setCursorState(next); }, []);
 
-  const history = useHistory();
+  const history = useHistory(filters.period);
   const rows = history.rows;
   const hostScope = useCallback((hostId: string | undefined) => hostIds.size === 0 || (hostId !== undefined && hostIds.has(hostId)), [hostIds]);
 
