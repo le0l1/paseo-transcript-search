@@ -185,7 +185,7 @@ export const searchHistory = defineRpc({
     /** Extended regular expression instead of a fixed string. */
     regex: z.boolean().default(false),
     caseSensitive: z.boolean().default(false),
-    agentIds: z.array(z.string().min(1)).min(1).max(MAX_SEARCH_AGENTS),
+    agentIds: z.array(z.string().min(1)).min(1).max(MAX_SEARCH_AGENTS).optional(),
     perAgentLimit: z.number().int().min(1).max(20).default(DEFAULT_PER_AGENT_LIMIT),
     /** Stable per surface mount; a newer search with the same key supersedes the older one. */
     clientKey: z.string().min(1).max(64).optional(),

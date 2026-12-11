@@ -50,16 +50,26 @@ export function useSearchState(initialQuery: string | undefined, nowMs: number) 
   }, [rows, history.data.projects, history.hosts, history.successfulHosts]);
 
   const searchable = isSearchable(filters.query);
-  // A one-letter query is not a search yet: browse until it is.
-  const effective = searchable ? filters : { ...filters, query: "" };
-  const inScope = useMemo(() => rows.filter((row) => hostScope(row.host?.id) && passesStaticFilters(row, filters, nowMs)), [rows, filters, nowMs, hostScope]);
-  const scopeSessions = useMemo(() => inScope.reduce((sum, row) => sum + visibleAgents(row, filters).length, 0), [inScope, filters]);
-  const agentIds = useMemo(() => inScope.flatMap((row) => visibleAgents(row, filters).filter((agent) => agent.transcript.searchable).map((agent) => agent.id)), [inScope, filters]);
+  const { archived, providers, projectIds, labels, period } = filters;
+  const staticFilters = useMemo<HistoryFilters>(
+    () => ({ ...EMPTY_FILTERS, archived, providers, projectIds, labels, period }),
+    [archived, providers, projectIds, labels, period],
+  );
+  const hasStaticFilters =
+    archived !== "all" || providers.size > 0 || projectIds.size > 0 || labels.size > 0 || period !== "all";
+  const scopeSignature = useMemo(() => {
+    const sorted = (set: ReadonlySet<string>) => [...set].sort().join(",");
+    return [archived, sorted(providers), sorted(projectIds), sorted(labels), period, sorted(hostIds)].join("|");
+  }, [archived, providers, projectIds, labels, period, hostIds]);
+
+  const inScope = useMemo(() => rows.filter((row) => hostScope(row.host?.id) && passesStaticFilters(row, staticFilters, nowMs)), [rows, staticFilters, nowMs, hostScope]);
+  const scopeSessions = useMemo(() => inScope.reduce((sum, row) => sum + visibleAgents(row, staticFilters).length, 0), [inScope, staticFilters]);
+  const agentIds = useMemo(() => inScope.flatMap((row) => visibleAgents(row, staticFilters).filter((agent) => agent.transcript.searchable).map((agent) => agent.id)), [inScope, staticFilters]);
   const unsearchable = scopeSessions - agentIds.length;
 
   const mode = searchMode(filters);
   const searchHosts = useMemo(() => history.successfulHosts.filter((host) => hostScope(host.serverId)), [history.successfulHosts, hostScope]);
-  const search = useHistorySearch(searchHosts, { query: filters.query, mode, regex: filters.regex, caseSensitive: filters.caseSensitive, agentIds });
+  const search = useHistorySearch(searchHosts, { query: filters.query, mode, regex: filters.regex, caseSensitive: filters.caseSensitive, agentIds, hasStaticFilters, scopeSignature });
   const indexNote = useIndexStatus(searchHosts, searchable && mode === "ranked");
 
   // While a new search runs, the last answer stays up (dimmed) instead of the list emptying per keystroke.
@@ -71,11 +81,24 @@ export function useSearchState(initialQuery: string | undefined, nowMs: number) 
   if (!searchable) last.current = null;
   const stale = searchable && !answered && last.current !== null;
   const shown: Shown | null = answered ? last.current : stale ? last.current : null;
-  const shownFilters = shown ? { ...effective, query: shown.query } : effective;
 
-  const results = useMemo(() => buildResults(rows, shownFilters, { nowMs, matches: shown?.matches ?? (searchable ? new Map() : null), ranked: shown?.ranked ?? false, hostIds })
-    .filter((result) => result.match !== null || !search.failedAgentIds.has(result.key) || !searchable), [rows, shownFilters.query, filters, nowMs, shown, hostIds, searchable, search.failedAgentIds]);
-  const groups = useMemo(() => groupResults(results, nowMs, shown?.ranked ?? false), [results, nowMs, shown?.ranked]);
+  const shownQuery = shown?.query ?? "";
+  const shownRegex = shown?.highlight.regex ?? false;
+  const shownCaseSensitive = shown?.highlight.caseSensitive ?? false;
+  const shownMatches = shown?.matches ?? null;
+  const shownRanked = shown?.ranked ?? false;
+
+  const results = useMemo(() => {
+    const resultsFilters: HistoryFilters = {
+      ...staticFilters,
+      query: shownQuery,
+      regex: shownRegex,
+      caseSensitive: shownCaseSensitive,
+    };
+    return buildResults(rows, resultsFilters, { nowMs, matches: shownMatches ?? (searchable ? new Map() : null), ranked: shownRanked, hostIds })
+      .filter((result) => result.match !== null || !search.failedAgentIds.has(result.key) || !searchable);
+  }, [rows, staticFilters, shownQuery, shownRegex, shownCaseSensitive, shownMatches, shownRanked, nowMs, hostIds, searchable, search.failedAgentIds]);
+  const groups = useMemo(() => groupResults(results, nowMs, shownRanked), [results, nowMs, shownRanked]);
   const cursors = useMemo(() => cursorsOf(groups, SNIPPETS_SHOWN), [groups]);
   const current = reconcileCursor(cursors, cursor);
   const selected = current ? results.find((result) => result.key === current.key) ?? null : null;
@@ -84,6 +107,7 @@ export function useSearchState(initialQuery: string | undefined, nowMs: number) 
   return {
     filters, setFilters, hostIds, setHostIds, cursor: current, setCursor, history, options,
     searchable, search, indexNote, results, groups, cursors, selected, stale,
+    scopeSignature, hasStaticFilters, shownRanked,
     highlight: shown?.highlight ?? (searchable ? { query: filters.query, regex: filters.regex, caseSensitive: filters.caseSensitive, ranked: mode === "ranked" } : null),
     shownQuery: shown?.query ?? null, scopeSessions, searchableSessions: agentIds.length, unsearchable, regexError,
     scopeHostLabels: searchHosts.map((host) => host.label),

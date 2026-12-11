@@ -10,6 +10,12 @@ export async function searchAll(
   input: Input,
   signal?: AbortSignal,
 ): Promise<Output> {
+  if (!input.agentIds) {
+    if (signal?.aborted) throw new Error("Search cancelled.");
+    const result = await search(input);
+    if (signal?.aborted) throw new Error("Search cancelled.");
+    return result;
+  }
   const merged: Output = { matches: [], searchedAgents: 0, unsearchableAgents: [], durationMs: 0, outputTruncated: false };
   for (let offset = 0; offset < input.agentIds.length; offset += MAX_SEARCH_AGENTS) {
     if (signal?.aborted) throw new Error("Search cancelled.");

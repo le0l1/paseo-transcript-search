@@ -128,7 +128,7 @@ export function rankedSearch(
 ): SearchOutput {
   const startedAt = Date.now();
   const db = handle.db;
-  const allowedIds = new Set(input.agentIds);
+  const allowedIds = input.agentIds ? new Set(input.agentIds) : null;
   const terms = tokenizeQuery(input.query);
   const base: SearchOutput = {
     matches: [],
@@ -141,14 +141,19 @@ export function rankedSearch(
 
   try {
     const fileMeta = getFileMetaCache(db);
-    let searchedAgents = 0;
-    const unsearchableAgents: string[] = [];
-    for (const id of input.agentIds) {
-      if (fileMeta.searchableAgents.has(id)) searchedAgents += 1;
-      else unsearchableAgents.push(id);
+    if (allowedIds) {
+      let searchedAgents = 0;
+      const unsearchableAgents: string[] = [];
+      for (const id of input.agentIds!) {
+        if (fileMeta.searchableAgents.has(id)) searchedAgents += 1;
+        else unsearchableAgents.push(id);
+      }
+      base.searchedAgents = searchedAgents;
+      base.unsearchableAgents = unsearchableAgents;
+    } else {
+      base.searchedAgents = fileMeta.searchableAgents.size;
+      base.unsearchableAgents = [];
     }
-    base.searchedAgents = searchedAgents;
-    base.unsearchableAgents = unsearchableAgents;
 
     const andExpression = buildMatchExpression(terms, { operator: "AND", prefixLast: true });
     const orExpression = buildMatchExpression(terms, { operator: "OR", prefixLast: true });
@@ -163,6 +168,9 @@ export function rankedSearch(
     const { body: bodyStatement, meta: metaStatement } = getPreparedStatements(db);
     const runBody = (expression: string): { rows: BodyRow[]; truncated: boolean } => {
       const raw = bodyStatement.all(expression, BODY_LIMIT) as unknown as BodyRow[];
+      if (!allowedIds) {
+        return { rows: raw, truncated: raw.length >= BODY_LIMIT };
+      }
       let filtered = raw.filter((row) => allowedIds.has(row.agent_id));
       let limitUsed = BODY_LIMIT;
       let rawCount = raw.length;
@@ -185,9 +193,8 @@ export function rankedSearch(
       }
     }
     const bodyRows = bodyResult.rows;
-    const metaRows = (metaStatement.all(orExpression, MARK_START, MARK_END) as unknown as MetaRow[]).filter(
-      (row) => allowedIds.has(row.agent_id),
-    );
+    const rawMetaRows = metaStatement.all(orExpression, MARK_START, MARK_END) as unknown as MetaRow[];
+    const metaRows = allowedIds ? rawMetaRows.filter((row) => allowedIds.has(row.agent_id)) : rawMetaRows;
 
     const locators = buildSnippetLocators(input.query, input.caseSensitive);
     const agents = new Map<string, AgentScore>();

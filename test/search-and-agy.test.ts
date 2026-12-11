@@ -13,6 +13,7 @@ import { META_COLUMNS, closeIndex, invalidateFileMetaCache, openIndex } from "..
 import { getIndexHandle, requestSync, stopIndexer } from "../server/indexer";
 import { rankedSearch } from "../server/ranked-search";
 import { restoreArchivedAgent } from "../server/restore-agent";
+import { runSearch } from "../server/search";
 import { classifyLine, stripAgyUserTags } from "../server/snippets";
 import { clearTranscriptCaches } from "../server/transcripts";
 
@@ -355,6 +356,20 @@ describe("AGY conversations_fts historical fallback", () => {
     assert.equal(excerpt.target, 0);
     assert.ok(excerpt.messages.some((m) => m.text.includes("微前端路由")));
     assert.ok(excerpt.messages.some((m) => m.text.includes("qiankun")));
+
+    // 4. runSearch with agentIds omitted searches all indexed sessions
+    const allRes = await runSearch({
+      query: "微前端",
+      mode: "ranked",
+      regex: false,
+      caseSensitive: false,
+      perAgentLimit: 3,
+    });
+    assert.equal(allRes.error, undefined);
+    assert.equal(allRes.searchedAgents, 1);
+    assert.deepEqual(allRes.unsearchableAgents, []);
+    assert.equal(allRes.matches.length, 1);
+    assert.equal(allRes.matches[0]?.agentId, "agy:hist-1");
 
     await stopIndexer();
   });

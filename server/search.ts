@@ -145,11 +145,12 @@ function compareByActivity(a: AgentRecord, b: AgentRecord): number {
 async function collectTargets(
   input: SearchInput,
 ): Promise<{ targets: SearchTarget[]; unsearchable: string[]; searched: number }> {
-  const wanted = new Set(input.agentIds);
-  const records = (await loadAgentRecords()).filter((record) => wanted.has(record.id));
+  const allRecords = await loadAgentRecords();
+  const wanted = input.agentIds ? new Set(input.agentIds) : null;
+  const records = wanted ? allRecords.filter((record) => wanted.has(record.id)) : [...allRecords];
   records.sort(compareByActivity);
   const found = new Set(records.map((record) => record.id));
-  const unsearchable = input.agentIds.filter((id) => !found.has(id));
+  const unsearchable = input.agentIds ? input.agentIds.filter((id) => !found.has(id)) : [];
   const targets: SearchTarget[] = [];
   let searched = 0;
   for (const record of records) {

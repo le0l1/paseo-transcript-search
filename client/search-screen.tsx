@@ -1,9 +1,9 @@
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { Modal } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { FlatList, Text, type TextInput, View } from "react-native";
+import { FlatList, Platform, Text, type TextInput, View } from "react-native";
 import { pluralize } from "../shared/model";
-import { type Cursor, type SessionResult, activeFilterCount, moveCursor, noResultSuggestions } from "../shared/results";
+import { type Cursor, type SessionResult, activeFilterCount, groupResults, moveCursor, noResultSuggestions } from "../shared/results";
 import { Button, GroupLabel, IconButton, text, useNow } from "./kit";
 import { useScreenKeys } from "./keyboard";
 import { useOpenSession } from "./open-session";
@@ -20,6 +20,7 @@ type Item = { kind: "group"; key: string; label: string; count: number } | { kin
 const TWO_PANE_WIDTH = 720;
 /** Below this the filters scroll sideways in one row instead of wrapping. */
 const ONE_ROW_FILTERS = 1040;
+const PAGE_SIZE = 80;
 export const SEARCH_SCREEN = "search";
 const ROOT_ID = "transcript-search-screen";
 
@@ -37,12 +38,26 @@ export function SearchScreen({ theme, layout, navigation, params, openSettings }
   const wide = !compact && width >= TWO_PANE_WIDTH;
   const narrowFilters = compact || (width > 0 && width < ONE_ROW_FILTERS);
   const [sheet, setSheet] = useState<Cursor | null>(null);
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const gutter = compact ? 16 : 24;
 
-  const items = useMemo<Item[]>(() => s.groups.flatMap((group) => [
+  useEffect(() => {
+    setVisibleCount(PAGE_SIZE);
+  }, [s.shownQuery, s.scopeSignature]);
+
+  const visibleResults = useMemo(
+    () => (visibleCount >= s.results.length ? s.results : s.results.slice(0, visibleCount)),
+    [s.results, visibleCount],
+  );
+  const visibleGroups = useMemo(
+    () => (visibleCount >= s.results.length ? s.groups : groupResults(visibleResults, nowMs, s.shownRanked)),
+    [visibleCount, s.results.length, s.groups, visibleResults, nowMs, s.shownRanked],
+  );
+
+  const items = useMemo<Item[]>(() => visibleGroups.flatMap((group) => [
     { kind: "group" as const, key: `g:${group.label}`, label: group.label, count: group.results.length },
     ...group.results.map((result) => ({ kind: "session" as const, key: result.key, result })),
-  ]), [s.groups]);
+  ]), [visibleGroups]);
 
   const remember = useCallback(() => { if (s.searchable) recentSearches.remember(s.filters.query); }, [s.searchable, s.filters.query]);
   const open = useCallback((result: SessionResult) => { remember(); setSheet(null); opener.open(result); }, [opener, remember]);
@@ -62,7 +77,14 @@ export function SearchScreen({ theme, layout, navigation, params, openSettings }
   const onKey = useCallback((key: SearchKey): boolean => {
     if (key === "down" || key === "up") {
       if (!wide && !s.cursor) return false;
-      select(moveCursor(s.cursors, s.cursor, key === "down" ? 1 : -1), true);
+      const next = moveCursor(s.cursors, s.cursor, key === "down" ? 1 : -1);
+      if (key === "down" && next && visibleCount < s.results.length) {
+        const resultIndex = s.results.findIndex((r) => r.key === next.key);
+        if (resultIndex >= visibleCount - 10) {
+          setVisibleCount((count) => Math.min(s.results.length, Math.max(count + PAGE_SIZE, resultIndex + PAGE_SIZE)));
+        }
+      }
+      select(next, true);
       return true;
     }
     if (key === "enter") {
@@ -157,19 +179,51 @@ export function SearchScreen({ theme, layout, navigation, params, openSettings }
     ? <RecentSearches theme={theme} items={recent} compact={compact} onPick={(query) => { setQuery(query); input.current?.focus(); }} onClear={() => recentSearches.clear()} />
     : null;
 
+  const keyExtractor = useCallback((item: Item) => item.key, []);
+  const renderItem = useCallback(
+    ({ item, index }: { item: Item; index: number }) =>
+      item.kind === "group" ? (
+        <View style={{ paddingHorizontal: 12, paddingTop: index === 0 ? 0 : 18, paddingBottom: 6 }}>
+          <GroupLabel theme={theme} label={item.label} count={item.count} />
+        </View>
+      ) : (
+        <SessionRow
+          result={item.result}
+          cursor={wide ? s.cursor : null}
+          query={s.highlight}
+          theme={theme}
+          compact={compact}
+          nowMs={nowMs}
+          onSelect={(next) => select(next)}
+          onOpen={open}
+        />
+      ),
+    [theme, wide, s.cursor, s.highlight, compact, nowMs, select, open],
+  );
+
+  const onEndReached = useCallback(() => {
+    if (visibleCount < s.results.length) {
+      setVisibleCount((count) => Math.min(s.results.length, count + PAGE_SIZE));
+    }
+  }, [visibleCount, s.results.length]);
+
   const resultsList = <FlatList
     ref={list}
     data={s.history.isPending ? [] : items}
-    keyExtractor={(item) => item.key}
+    keyExtractor={keyExtractor}
     style={{ flex: 1, opacity: s.stale ? 0.55 : 1 }}
     contentContainerStyle={{ paddingHorizontal: wide && s.results.length > 0 ? 12 : gutter - 8, paddingTop: 14, paddingBottom: 32 }}
     keyboardShouldPersistTaps="handled"
+    initialNumToRender={15}
+    maxToRenderPerBatch={10}
+    windowSize={5}
+    removeClippedSubviews={Platform.OS !== "web"}
+    onEndReached={onEndReached}
+    onEndReachedThreshold={0.4}
     ListHeaderComponent={listHeader ? <View style={{ paddingHorizontal: 8, paddingBottom: 8 }}>{listHeader}</View> : null}
     ListEmptyComponent={empty}
     onScrollToIndexFailed={({ averageItemLength, index }) => list.current?.scrollToOffset({ offset: Math.max(0, averageItemLength * index - 120), animated: false })}
-    renderItem={({ item, index }) => item.kind === "group"
-      ? <View style={{ paddingHorizontal: 12, paddingTop: index === 0 ? 0 : 18, paddingBottom: 6 }}><GroupLabel theme={theme} label={item.label} count={item.count} /></View>
-      : <SessionRow result={item.result} cursor={wide ? s.cursor : null} query={s.highlight} theme={theme} compact={compact} nowMs={nowMs} onSelect={(next) => select(next)} onOpen={open} />}
+    renderItem={renderItem}
   />;
 
   return <View nativeID={ROOT_ID} style={{ flex: 1, backgroundColor: c.surface0 }} onLayout={(event) => setWidth(event.nativeEvent.layout.width)}>

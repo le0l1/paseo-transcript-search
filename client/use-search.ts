@@ -27,6 +27,8 @@ export interface SearchOptions {
   query: string; mode: SearchMode; regex: boolean; caseSensitive: boolean;
   /** Host-qualified IDs kept by static filters and with retained transcripts. */
   agentIds: readonly string[];
+  hasStaticFilters: boolean;
+  scopeSignature: string;
 }
 
 export function useHistorySearch(hosts: readonly SearchHost[], options: SearchOptions) {
@@ -44,11 +46,12 @@ export function useHistorySearch(hosts: readonly SearchHost[], options: SearchOp
     return ids.length ? [{ ...host, ids }] : [];
   });
   const queries = useQueries({ queries: targets.map(host => ({
-    queryKey: ["agents-history", "search", host.serverId, host.generation, debouncedQuery, options.mode, options.regex, options.caseSensitive, host.ids] as const,
+    queryKey: ["agents-history", "search", host.serverId, host.generation, debouncedQuery, options.mode, options.regex, options.caseSensitive, options.hasStaticFilters ? options.scopeSignature : "all"] as const,
     queryFn: async ({ signal }: { signal: AbortSignal }) => {
       const result = await searchAll(input => rpcForHost(host.serverId)(searchHistory, input), {
         query: debouncedQuery, mode: options.mode, regex: options.regex, caseSensitive: options.caseSensitive,
-        agentIds: host.ids, perAgentLimit: DEFAULT_PER_AGENT_LIMIT, clientKey,
+        ...(options.hasStaticFilters ? { agentIds: host.ids } : {}),
+        perAgentLimit: DEFAULT_PER_AGENT_LIMIT, clientKey,
       }, signal);
       if (result.error?.code === "busy" || result.error?.code === "superseded") throw new Error(result.error.message);
       return scopeSearch(host.serverId, result);
