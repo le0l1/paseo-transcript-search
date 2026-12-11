@@ -3,7 +3,8 @@ import { useRef, type MutableRefObject, type ReactNode, type RefObject } from "r
 import { Platform, type ScrollView as NativeScrollView, Text, View } from "react-native";
 import type { Excerpt, ExcerptMessage } from "../shared/contracts";
 import type { HighlightQuery } from "../shared/highlight";
-import { formatTimeAgo } from "../shared/model";
+import { sourceKey } from "../shared/host-model";
+import { agyRawConversationId, formatTimeAgo, isAgySession } from "../shared/model";
 import type { SessionResult } from "../shared/results";
 import { Button, Chip, Kbd, Marked, text, type Theme } from "./kit";
 import { Reveal, Skeleton } from "./motion";
@@ -57,6 +58,9 @@ export function Preview({ result, snippet, query, theme, compact, nowMs, canOpen
     if (viewport.current > 0 && y + Math.min(height, 120) > viewport.current) scroller.current?.scrollTo({ y: Math.max(0, y - 24), animated: false });
   };
   const archived = Boolean(result.agent.archivedAt);
+  const rawAgentId = sourceKey(result.key).id;
+  const agy = isAgySession(result.agent.provider, rawAgentId);
+  const agyId = agy ? agyRawConversationId(rawAgentId) : "";
   const ago = formatTimeAgo(result.activityMs, nowMs);
   const shown = result.match?.snippets.length ?? 0;
   const hits = result.match?.hitCount ?? 0;
@@ -70,9 +74,20 @@ export function Preview({ result, snippet, query, theme, compact, nowMs, canOpen
     catch { toast.error("Couldn't copy here. Select the text instead."); }
   };
 
+  const copyAgyId = async () => {
+    try { await copyText(agyId); toast.show("Copied AGY session ID", { variant: "success" }); }
+    catch { toast.error("Couldn't copy the session ID."); }
+  };
+
   const actions = (
     <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-      {canOpen ? <Button theme={theme} kind="primary" compact={compact} icon={archived ? "ArchiveRestore" : "ArrowUpRight"} title={archived ? "Restore and open" : "Open session"} trailing={compact ? undefined : "↵"}
+      {agy ? (
+        <>
+          <Button theme={theme} kind="primary" compact={compact} icon="Terminal" title={compact ? "Copy command" : "Copy AGY command"} trailing={compact ? undefined : "↵"}
+            accessibilityLabel={`Copy AGY resume command for ${result.info.title}`} onPress={() => onOpen(result)} />
+          <Button theme={theme} compact={compact} icon="Copy" title="Copy ID" accessibilityLabel="Copy the AGY session ID" onPress={() => void copyAgyId()} />
+        </>
+      ) : canOpen ? <Button theme={theme} kind="primary" compact={compact} icon={archived ? "ArchiveRestore" : "ArrowUpRight"} title={archived ? "Restore and open" : "Open session"} trailing={compact ? undefined : "↵"}
         accessibilityLabel={archived ? `Restore and open ${result.info.title} on ${result.host.label}` : `Open ${result.info.title} on ${result.host.label}`} onPress={() => onOpen(result)} /> : null}
       <Button theme={theme} compact={compact} icon="Copy" title={compact ? "Copy" : "Copy excerpt"} accessibilityLabel="Copy the excerpt" disabled={!data || data.messages.length === 0} onPress={() => void copy()} />
       {canOpen && !result.row.synthetic ? <Button theme={theme} kind="ghost" compact={compact} icon="FolderOpen" title="Workspace" accessibilityLabel={`Open the workspace ${result.info.workspaceTitle ?? ""}`} onPress={() => onOpenWorkspace(result)} /> : null}
@@ -114,7 +129,7 @@ export function Preview({ result, snippet, query, theme, compact, nowMs, canOpen
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 24, paddingVertical: 10, borderTopWidth: 1, borderTopColor: c.border }}>
         <Kbd theme={theme} label="↑↓" /><Text style={t.small}>move</Text>
         <View style={{ width: 6 }} />
-        <Kbd theme={theme} label="↵" /><Text style={t.small}>{archived ? "restore and open" : "open"}</Text>
+        <Kbd theme={theme} label="↵" /><Text style={t.small}>{agy ? "copy command" : archived ? "restore and open" : "open"}</Text>
         {query ? <><View style={{ width: 6 }} /><Kbd theme={theme} label="esc" /><Text style={t.small}>clear</Text></> : null}
       </View>
     )}

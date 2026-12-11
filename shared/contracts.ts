@@ -172,7 +172,7 @@ export const indexStatus = defineRpc({
   output: IndexStatusSchema,
 });
 
-export const MAX_SEARCH_AGENTS = 2000;
+export const MAX_SEARCH_AGENTS = 20000;
 export const DEFAULT_PER_AGENT_LIMIT = 3;
 
 export const searchHistory = defineRpc({

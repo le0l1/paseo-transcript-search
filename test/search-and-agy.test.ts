@@ -1,0 +1,361 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, describe, it } from "node:test";
+
+import { clearAgyCache, loadAgyAgentRecords, parseAgyWorkspaceCwd } from "../server/agy";
+import { type AgentRecord, buildCensus, clearCensusCaches } from "../server/census";
+import { excerptForAgent, readFileExcerpt } from "../server/excerpt";
+import { buildMatchExpression, preprocessFtsText, tokenizeQuery } from "../server/fts-query";
+import { META_COLUMNS, closeIndex, invalidateFileMetaCache, openIndex } from "../server/index-db";
+import { getIndexHandle, requestSync, stopIndexer } from "../server/indexer";
+import { rankedSearch } from "../server/ranked-search";
+import { restoreArchivedAgent } from "../server/restore-agent";
+import { classifyLine, stripAgyUserTags } from "../server/snippets";
+import { clearTranscriptCaches } from "../server/transcripts";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  delete process.env.PASEO_AGENTS_HISTORY_DB;
+  delete process.env.ANTIGRAVITY_DATA_DIR;
+  delete process.env.PASEO_HOME;
+  clearCensusCaches();
+  clearTranscriptCaches();
+  clearAgyCache();
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("CJK 2-gram and code identifier FTS5 indexing & ranked search", () => {
+  it("tokenizes CJK phrases, single CJK chars, and code identifiers consistently", () => {
+    const processed = preprocessFtsText("优化工作台 conversation_summaries foo/bar.ts 猫");
+    assert.equal(processed, "优化 化工 工作 作台 conversation summaries foo bar ts 猫");
+
+    assert.deepEqual(tokenizeQuery("优化"), ["优化"]);
+    assert.deepEqual(tokenizeQuery("工作台"), ["工作", "作台"]);
+    assert.deepEqual(tokenizeQuery("conversation_summaries"), ["conversation", "summaries"]);
+
+    const expr = buildMatchExpression(["工作", "作台"], { operator: "AND", prefixLast: true });
+    assert.equal(expr, '"工作" AND "作台"');
+  });
+
+  it("indexes and ranks CJK, code identifiers, and metadata with exact raw_text highlights", () => {
+    const dir = makeTempDir("ts-fts-");
+    process.env.PASEO_AGENTS_HISTORY_DB = join(dir, "search.sqlite");
+    const opened = openIndex();
+    assert.equal(opened.ok, true);
+    if (!opened.ok) return;
+
+    const { handle } = opened;
+    const { db } = handle;
+    try {
+      db.prepare("INSERT INTO files (id, path, agent_id, provider, kind) VALUES (1, '/tmp/a.jsonl', 'agent-1', 'agy', 'main')").run();
+      db.prepare("INSERT INTO files (id, path, agent_id, provider, kind) VALUES (2, '/tmp/b.jsonl', 'agent-2', 'claude', 'main')").run();
+      invalidateFileMetaCache(db);
+
+      const raw1 = "我们需要优化工作台上的 conversation_summaries 查询延迟。";
+      const raw2 = "Another unrelated transcript about cooking pasta.";
+      db.prepare(
+        "INSERT INTO chunks (text, raw_text, agent_id, file_id, line, byte_offset, role, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      ).run(preprocessFtsText(raw1), raw1, "agent-1", 1, 12, 512, "user", "2026-12-11T00:00:00.000Z");
+      db.prepare(
+        "INSERT INTO chunks (text, raw_text, agent_id, file_id, line, byte_offset, role, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      ).run(preprocessFtsText(raw2), raw2, "agent-2", 2, 3, 128, "assistant", "2026-12-11T00:00:00.000Z");
+
+      const metaValues = META_COLUMNS.map((col) =>
+        col === "title" ? preprocessFtsText("优化工作台插件") : col === "provider" ? "agy" : "",
+      );
+      db.prepare(`INSERT INTO agent_meta (agent_id, ${META_COLUMNS.join(", ")}) VALUES (?, ${META_COLUMNS.map(() => "?").join(", ")})`).run(
+        "agent-1",
+        ...metaValues,
+      );
+
+      const records = new Map<string, AgentRecord>([
+        ["agent-1", { id: "agent-1", provider: "agy", cwd: "/tmp", createdAt: "2026-12-11T00:00:00.000Z" }],
+        ["agent-2", { id: "agent-2", provider: "claude", cwd: "/tmp", createdAt: "2026-12-11T00:00:00.000Z" }],
+      ]);
+
+      // CJK 2-char phrase
+      const resCjk2 = rankedSearch(
+        { query: "优化", mode: "ranked", regex: false, caseSensitive: false, agentIds: ["agent-1", "agent-2"], perAgentLimit: 3 },
+        handle,
+        records,
+      );
+      assert.equal(resCjk2.matches.length, 1);
+      assert.equal(resCjk2.matches[0]?.agentId, "agent-1");
+      assert.equal(resCjk2.matches[0]?.metadataHit, true);
+      assert.equal(resCjk2.matches[0]?.snippets[0]?.match, "优化");
+      assert.ok(resCjk2.matches[0]?.snippets[0]?.after.includes("工作台"));
+
+      // CJK 3-char phrase
+      const resCjk3 = rankedSearch(
+        { query: "工作台", mode: "ranked", regex: false, caseSensitive: false, agentIds: ["agent-1", "agent-2"], perAgentLimit: 3 },
+        handle,
+        records,
+      );
+      assert.equal(resCjk3.matches.length, 1);
+      assert.equal(resCjk3.matches[0]?.snippets[0]?.match, "工作台");
+
+      // Code identifier with underscore
+      const resCode = rankedSearch(
+        { query: "conversation_summaries", mode: "ranked", regex: false, caseSensitive: false, agentIds: ["agent-1", "agent-2"], perAgentLimit: 3 },
+        handle,
+        records,
+      );
+      assert.equal(resCode.matches.length, 1);
+      assert.equal(resCode.matches[0]?.snippets[0]?.match, "conversation_summaries");
+    } finally {
+      closeIndex(handle);
+    }
+  });
+});
+
+describe("AGY transcript parsing & DB loading", () => {
+  it("strips wrapper tags from USER_INPUT and classifies PLANNER_RESPONSE & GENERIC", () => {
+    const rawUser =
+      "<USER_REQUEST>\n帮我优化搜索速度\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ntime: now\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nchanged\n</USER_SETTINGS_CHANGE>";
+    assert.equal(stripAgyUserTags(rawUser), "帮我优化搜索速度");
+
+    const userLine = JSON.stringify({
+      type: "USER_INPUT",
+      source: "USER_EXPLICIT",
+      created_at: "2026-12-11T03:00:00Z",
+      content: rawUser,
+    });
+    const parsedUser = classifyLine(userLine, "agy");
+    assert.deepEqual(parsedUser, {
+      role: "user",
+      text: "帮我优化搜索速度",
+      timestamp: "2026-12-11T03:00:00Z",
+    });
+
+    const assistantLine = JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      source: "MODEL",
+      created_at: "2026-12-11T03:00:05Z",
+      content: "好的，我来优化。",
+    });
+    assert.deepEqual(classifyLine(assistantLine, "agy"), {
+      role: "assistant",
+      text: "好的，我来优化。",
+      timestamp: "2026-12-11T03:00:05Z",
+    });
+
+    const toolCallLine = JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      source: "MODEL",
+      created_at: "2026-12-11T03:00:06Z",
+      tool_calls: [{ name: "read_file", arguments: { Path: "/tmp/a.ts" } }],
+    });
+    const parsedTool = classifyLine(toolCallLine, "agy");
+    assert.equal(parsedTool?.role, "tool");
+    assert.ok(parsedTool?.text.includes("read_file"));
+
+    const genericLine = JSON.stringify({
+      type: "GENERIC",
+      source: "MODEL",
+      content: "noisy raw tool output",
+    });
+    assert.equal(classifyLine(genericLine, "agy")?.role, "other");
+  });
+
+  it("filters out child sessions and maps file:// workspace URIs", async () => {
+    const dir = makeTempDir("ts-agy-");
+    process.env.ANTIGRAVITY_DATA_DIR = dir;
+    mkdirSync(dir, { recursive: true });
+    const db = new DatabaseSync(join(dir, "conversation_summaries.db"));
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        last_modified_time TEXT NOT NULL,
+        workspace_uris TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT '',
+        parent_conversation_id TEXT NOT NULL DEFAULT '',
+        last_user_input_time TEXT NOT NULL
+      );
+    `);
+    db.prepare(
+      "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).run(
+      "top-1",
+      "Top Level Session",
+      "2026-12-11 03:10:00+00:00",
+      '["file:///Users/test/my%20project"]',
+      "CASCADE_RUN_STATUS_IDLE",
+      "",
+      "2026-12-11 03:09:00+00:00",
+    );
+    db.prepare(
+      "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).run(
+      "child-1",
+      "Child Subagent",
+      "2026-12-11 03:10:00+00:00",
+      '["file:///Users/test/my%20project"]',
+      "CASCADE_RUN_STATUS_IDLE",
+      "top-1",
+      "2026-12-11 03:09:00+00:00",
+    );
+    db.close();
+
+    const records = await loadAgyAgentRecords();
+    assert.equal(records.length, 1);
+    assert.equal(records[0]?.id, "agy:top-1");
+    assert.equal(records[0]?.provider, "agy");
+    assert.equal(records[0]?.cwd, "/Users/test/my project");
+    assert.equal(records[0]?.lastStatus, "idle");
+    assert.equal(parseAgyWorkspaceCwd('["file:///Users/foo/bar"]'), "/Users/foo/bar");
+  });
+
+  it("rejects restoreArchivedAgent for agy:* IDs", async () => {
+    await assert.rejects(
+      () => restoreArchivedAgent("agy:1234", {} as never),
+      /read-only|cannot be restored/i,
+    );
+  });
+});
+
+describe("Fast excerpt seeking with byteOffset and fallback", () => {
+  it("seeks directly to byteOffset and falls back cleanly on stale offset", async () => {
+    const dir = makeTempDir("ts-excerpt-");
+    const filePath = join(dir, "transcript.jsonl");
+    const lines = [
+      JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", content: "<USER_REQUEST>Opening question</USER_REQUEST>" }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", source: "MODEL", content: "First answer" }),
+      JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", content: "<USER_REQUEST>Second question</USER_REQUEST>" }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", source: "MODEL", content: "Target answer with keyword" }),
+      JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", content: "<USER_REQUEST>Followup</USER_REQUEST>" }),
+    ];
+    const content = lines.join("\n") + "\n";
+    writeFileSync(filePath, content, "utf8");
+
+    const targetOffset = Buffer.byteLength(lines.slice(0, 3).join("\n") + "\n", "utf8");
+    const fast = await readFileExcerpt(filePath, "agy", {
+      lineNumber: 4,
+      byteOffset: targetOffset,
+      radius: 1,
+      query: "keyword",
+    });
+    assert.equal(fast.target, 1);
+    assert.equal(fast.messages[1]?.line, 4);
+    assert.equal(fast.messages[1]?.text, "Target answer with keyword");
+    assert.equal(fast.messages[0]?.line, 3);
+    assert.equal(fast.messages[2]?.line, 5);
+    assert.equal(fast.opening?.line, 1);
+    assert.equal(fast.opening?.text, "Opening question");
+
+    // Stale/mid-line byteOffset should fall back to linear scan and still succeed.
+    const fallback = await readFileExcerpt(filePath, "agy", {
+      lineNumber: 4,
+      byteOffset: targetOffset + 5,
+      radius: 1,
+      query: "keyword",
+    });
+    assert.equal(fallback.target, 1);
+    assert.equal(fallback.messages[1]?.line, 4);
+    assert.equal(fallback.messages[1]?.text, "Target answer with keyword");
+  });
+});
+
+describe("AGY conversations_fts historical fallback", () => {
+  it("indexes, searches, and previews AGY sessions without transcript.jsonl on disk", async () => {
+    const dir = makeTempDir("ts-agy-fts-");
+    const paseoDir = makeTempDir("ts-paseo-");
+    process.env.ANTIGRAVITY_DATA_DIR = dir;
+    process.env.PASEO_HOME = paseoDir;
+    process.env.PASEO_AGENTS_HISTORY_DB = join(dir, "search.sqlite");
+
+    const db = new DatabaseSync(join(dir, "conversation_summaries.db"));
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        last_modified_time TEXT NOT NULL,
+        workspace_uris TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT '',
+        parent_conversation_id TEXT NOT NULL DEFAULT '',
+        last_user_input_time TEXT NOT NULL
+      );
+      CREATE VIRTUAL TABLE conversations_fts USING fts5(
+        conversation_id UNINDEXED,
+        chunk_index UNINDEXED,
+        user_body,
+        agent_body
+      );
+    `);
+    db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      "hist-1",
+      "历史会话搜索",
+      "2026-12-11 04:00:00+00:00",
+      '["file:///Users/test/repo"]',
+      "CASCADE_RUN_STATUS_IDLE",
+      "",
+      "2026-12-11 03:59:00+00:00",
+    );
+    db.prepare("INSERT INTO conversations_fts (conversation_id, chunk_index, user_body, agent_body) VALUES (?, ?, ?, ?)").run(
+      "hist-1",
+      0,
+      "如何配置微前端路由",
+      "可以通过 qiankun 注册子应用路由。",
+    );
+    db.prepare("INSERT INTO conversations_fts (conversation_id, chunk_index, user_body, agent_body) VALUES (?, ?, ?, ?)").run(
+      "hist-1",
+      1,
+      "能给个代码示例吗",
+      "registerMicroApps([{ name: 'sub-app', activeRule: '/app' }]);",
+    );
+    db.close();
+
+    // 1. Census marks it searchable even without brain/hist-1/.../transcript.jsonl
+    const census = await buildCensus();
+    const agent = census.agents.find((a) => a.id === "agy:hist-1");
+    assert.ok(agent);
+    assert.equal(agent.transcript.searchable, true);
+    assert.equal(agent.transcript.fileCount, 1);
+
+    // 2. Indexer indexes the virtual agy-fts:// source and rankedSearch hits it
+    requestSync("test");
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+      const handle = getIndexHandle();
+      if (handle) {
+        const row = handle.db.prepare("SELECT indexed_at FROM files WHERE agent_id = 'agy:hist-1'").get() as
+          | { indexed_at: string | null }
+          | undefined;
+        if (row?.indexed_at) break;
+      }
+    }
+    const handle = getIndexHandle();
+    assert.ok(handle);
+    const records = new Map<string, AgentRecord>([
+      ["agy:hist-1", { id: "agy:hist-1", provider: "agy", cwd: "/Users/test/repo", createdAt: "2026-12-11T03:59:00.000Z" }],
+    ]);
+    const searchRes = rankedSearch(
+      { query: "微前端", mode: "ranked", regex: false, caseSensitive: false, agentIds: ["agy:hist-1"], perAgentLimit: 3 },
+      handle,
+      records,
+    );
+    assert.equal(searchRes.matches.length, 1);
+    assert.equal(searchRes.matches[0]?.snippets[0]?.match, "微前端");
+
+    // 3. Excerpt preview reads cleanly from conversations_fts
+    const excerpt = await excerptForAgent("agy:hist-1", undefined, { lineNumber: 1, radius: 2, query: "微前端" });
+    assert.equal(excerpt.target, 0);
+    assert.ok(excerpt.messages.some((m) => m.text.includes("微前端路由")));
+    assert.ok(excerpt.messages.some((m) => m.text.includes("qiankun")));
+
+    await stopIndexer();
+  });
+});

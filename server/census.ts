@@ -11,6 +11,7 @@ import type {
   listHistory,
 } from "../shared/contracts";
 import { AGENT_STATUSES } from "../shared/contracts";
+import { clearAgyCache, loadAgyAgentRecords } from "./agy";
 import { paseoHome } from "./paseo-home";
 import { resolveTranscripts } from "./transcripts";
 
@@ -87,14 +88,22 @@ interface CachedFile<Value> {
   value: Value;
 }
 
+const AGENT_RECORDS_TTL_MS = 5_000;
+const BUILD_CENSUS_TTL_MS = 2_000;
+
 let workspaceFile: CachedFile<WorkspaceRecord[]> | null = null;
 let projectFile: CachedFile<ProjectRecord[]> | null = null;
 const agentFiles = new Map<string, CachedFile<AgentRecord | null>>();
+let cachedAgentRecords: { at: number; list: AgentRecord[]; map: Map<string, AgentRecord> } | null = null;
+let cachedCensus: { at: number; value: RpcOutput<typeof listHistory> } | null = null;
 
 export function clearCensusCaches(): void {
   workspaceFile = null;
   projectFile = null;
   agentFiles.clear();
+  cachedAgentRecords = null;
+  cachedCensus = null;
+  clearAgyCache();
 }
 
 function isMissing(error: unknown): boolean {
@@ -193,6 +202,9 @@ async function listDirectory(path: string): Promise<Dirent[]> {
 
 /** Every stored agent record, archived ones included, internal ones excluded. */
 export async function loadAgentRecords(): Promise<AgentRecord[]> {
+  if (cachedAgentRecords && Date.now() - cachedAgentRecords.at < AGENT_RECORDS_TTL_MS) {
+    return cachedAgentRecords.list;
+  }
   const root = join(paseoHome(), "agents");
   const seen = new Set<string>();
   const records: AgentRecord[] = [];
@@ -221,7 +233,19 @@ export async function loadAgentRecords(): Promise<AgentRecord[]> {
   for (const path of [...agentFiles.keys()]) {
     if (!seen.has(path)) agentFiles.delete(path);
   }
+  const agyRecords = await loadAgyAgentRecords();
+  if (agyRecords.length > 0) records.push(...agyRecords);
+  const map = new Map(records.map((record) => [record.id, record] as const));
+  cachedAgentRecords = { at: Date.now(), list: records, map };
   return records;
+}
+
+export async function loadAgentRecordsMap(): Promise<ReadonlyMap<string, AgentRecord>> {
+  if (cachedAgentRecords && Date.now() - cachedAgentRecords.at < AGENT_RECORDS_TTL_MS) {
+    return cachedAgentRecords.map;
+  }
+  await loadAgentRecords();
+  return cachedAgentRecords!.map;
 }
 
 function normalizeCwd(cwd: string): string {
@@ -325,6 +349,9 @@ export function resolveWorkspace(record: AgentRecord, lookup: WorkspaceLookup): 
 }
 
 export async function buildCensus(): Promise<RpcOutput<typeof listHistory>> {
+  if (cachedCensus && Date.now() - cachedCensus.at < BUILD_CENSUS_TTL_MS) {
+    return cachedCensus.value;
+  }
   const { workspaces: workspaceRecords, projects: projectRecords, agents: agentRecords } =
     await loadCensusRecords();
   const lookup = buildWorkspaceLookup(workspaceRecords);
@@ -351,10 +378,12 @@ export async function buildCensus(): Promise<RpcOutput<typeof listHistory>> {
     return summary;
   });
 
-  return {
+  const value: RpcOutput<typeof listHistory> = {
     projects: projectRecords.map(toProjectSummary),
     workspaces: workspaceRecords.map(toWorkspaceSummary),
     agents,
     generatedAt: new Date().toISOString(),
   };
+  cachedCensus = { at: Date.now(), value };
+  return value;
 }

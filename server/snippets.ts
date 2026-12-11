@@ -189,6 +189,51 @@ function safeStringify(value: unknown): string {
   }
 }
 
+/** Strips AGY wrapper tags from USER_INPUT content so only the actual user text remains. */
+export function stripAgyUserTags(text: string): string {
+  let cleaned = text
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, "")
+    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, "");
+  const userReqMatch = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i.exec(cleaned);
+  if (userReqMatch?.[1] !== undefined) {
+    cleaned = userReqMatch[1];
+  } else {
+    cleaned = cleaned.replace(/<\/?USER_REQUEST>/gi, "");
+  }
+  return cleaned.trim();
+}
+
+function classifyAgy(record: Record<string, unknown>): Extracted | null {
+  const type = asString(record["type"]);
+  const source = asString(record["source"]);
+  const timestamp = asString(record["created_at"]) ?? asString(record["timestamp"]) ?? undefined;
+  if (type === "USER_INPUT" || source === "USER_EXPLICIT") {
+    const raw = textParts(record["content"]);
+    const cleaned = stripAgyUserTags(raw);
+    return { role: cleaned ? "user" : "other", text: cleaned, timestamp };
+  }
+  if (type === "PLANNER_RESPONSE") {
+    const content = textParts(record["content"]).trim();
+    if (content) return { role: "assistant", text: content, timestamp };
+    const toolCalls = record["tool_calls"];
+    if (Array.isArray(toolCalls) && toolCalls.length > 0) {
+      const tools: string[] = [];
+      for (const call of toolCalls) {
+        if (!isRecord(call)) continue;
+        const name = asString(call["name"]) ?? asString(call["tool_name"]) ?? "tool";
+        const args = call["arguments"] ?? call["input"] ?? call["args"];
+        tools.push(`${name} ${safeStringify(args)}`.trim());
+      }
+      if (tools.length > 0) return { role: "tool", text: tools.join("\n"), timestamp };
+    }
+    return { role: "other", text: "", timestamp };
+  }
+  if (type === "GENERIC") {
+    return { role: "other", text: "", timestamp };
+  }
+  return { role: "other", text: "", timestamp };
+}
+
 export function classifyLine(raw: string, provider: string): Extracted | null {
   if (raw.length > PARSE_CAP) return null;
   let parsed: unknown;
@@ -199,6 +244,8 @@ export function classifyLine(raw: string, provider: string): Extracted | null {
   }
   if (!isRecord(parsed)) return null;
   switch (provider) {
+    case "agy":
+      return classifyAgy(parsed);
     case "claude":
       return classifyClaude(parsed);
     case "codex":

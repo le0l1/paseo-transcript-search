@@ -21,7 +21,7 @@ export function contributeAgentTools(server: PluginServerContext) {
       let searchedAgents = 0, truncated = false;
       for (let offset = 0; offset < selected.length; offset += MAX_SEARCH_AGENTS) {
         if (signal.aborted) throw new Error("Tool call cancelled.");
-        const result = await runSearch({ query, mode: "regex", regex: false, caseSensitive: false, agentIds: selected.slice(offset, offset + MAX_SEARCH_AGENTS).map(a => a.id), perAgentLimit: 3 }, signal);
+        const result = await runSearch({ query, mode: "ranked", regex: false, caseSensitive: false, agentIds: selected.slice(offset, offset + MAX_SEARCH_AGENTS).map(a => a.id), perAgentLimit: 3 }, signal);
         if (result.error) return { text: result.error.message, isError: true };
         searchedAgents += result.searchedAgents;
         matches.push(...result.matches);

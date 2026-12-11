@@ -5,7 +5,8 @@ import { basename, join } from "node:path";
 import type { Readable } from "node:stream";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { AgentMatch, SearchError, Snippet, SnippetRole, searchHistory } from "../shared/contracts";
-import { type AgentRecord, loadAgentRecords } from "./census";
+import { isAgyFtsPath } from "./agy";
+import { type AgentRecord, loadAgentRecords, loadAgentRecordsMap } from "./census";
 import { getIndexHandle, getIndexStatus, requestSync } from "./indexer";
 import { rankedSearch } from "./ranked-search";
 import { PARSE_CAP, type SnippetSource, buildLocator, extractSnippet } from "./snippets";
@@ -128,7 +129,7 @@ async function dispatch(input: SearchInput, signal: AbortSignal): Promise<Search
     return { ...(await execute(input, signal)), mode: "regex", fallback: "index-empty", index: getIndexStatus() };
   }
   if (status.stale) requestSync("search");
-  const records = new Map((await loadAgentRecords()).map((record) => [record.id, record] as const));
+  const records = await loadAgentRecordsMap();
   if (signal.aborted) {
     return emptyResult({ error: { code: "superseded", message: "A newer search replaced this one." } });
   }
@@ -153,12 +154,13 @@ async function collectTargets(
   let searched = 0;
   for (const record of records) {
     const resolution = await resolveTranscripts(record);
-    if (resolution.files.length === 0) {
+    const realFiles = resolution.files.filter((file) => !isAgyFtsPath(file.path));
+    if (realFiles.length === 0) {
       unsearchable.push(record.id);
       continue;
     }
     searched += 1;
-    for (const file of resolution.files) {
+    for (const file of realFiles) {
       targets.push({ agentId: record.id, provider: record.provider, file });
     }
   }

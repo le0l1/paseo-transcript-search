@@ -3,6 +3,7 @@ import { type FileHandle, open, stat } from "node:fs/promises";
 import type { StatementSync } from "node:sqlite";
 import { setImmediate as yieldToLoop } from "node:timers/promises";
 import type { IndexStatus } from "../shared/contracts";
+import { type AgyFtsChunk, agyFtsConversationId, isAgyFtsPath, readAgyFtsBatch } from "./agy";
 import {
   type AgentRecord,
   type ProjectRecord,
@@ -12,7 +13,15 @@ import {
   mapWithConcurrency,
   resolveWorkspace,
 } from "./census";
-import { type IndexHandle, type IndexUnavailableReason, META_COLUMNS, closeIndex, openIndex } from "./index-db";
+import { preprocessFtsText } from "./fts-query";
+import {
+  type IndexHandle,
+  type IndexUnavailableReason,
+  META_COLUMNS,
+  closeIndex,
+  invalidateFileMetaCache,
+  openIndex,
+} from "./index-db";
 import { PARSE_CAP, classifyLine } from "./snippets";
 import { type TranscriptFile, resolveTranscripts } from "./transcripts";
 
@@ -64,6 +73,7 @@ interface PlannedFile {
   kind: TranscriptFile["kind"];
   agentId: string;
   provider: string;
+  mtimeMs?: number;
 }
 
 interface Job {
@@ -99,7 +109,9 @@ interface Statements {
 
 interface PendingChunk {
   text: string;
+  rawText: string;
   line: number;
+  byteOffset: number;
   role: string;
   ts: string | null;
 }
@@ -142,7 +154,9 @@ function prepare(db: IndexHandle["db"]): Statements {
     failFile: db.prepare("UPDATE files SET error = ? WHERE id = ?"),
     deleteChunksOfFile: db.prepare("DELETE FROM chunks WHERE file_id = ?"),
     deleteFile: db.prepare("DELETE FROM files WHERE id = ?"),
-    insertChunk: db.prepare("INSERT INTO chunks (text, agent_id, file_id, line, role, ts) VALUES (?, ?, ?, ?, ?, ?)"),
+    insertChunk: db.prepare(
+      "INSERT INTO chunks (text, raw_text, agent_id, file_id, line, byte_offset, role, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    ),
     selectAgentHash: db.prepare("SELECT meta_hash FROM agents WHERE id = ?"),
     deleteMeta: db.prepare("DELETE FROM agent_meta WHERE agent_id = ?"),
     insertMeta: db.prepare(`INSERT INTO agent_meta (agent_id, ${metaColumns}) VALUES (?, ${metaPlaceholders})`),
@@ -151,7 +165,7 @@ function prepare(db: IndexHandle["db"]): Statements {
     ),
     selectAgents: db.prepare("SELECT id FROM agents"),
     deleteAgent: db.prepare("DELETE FROM agents WHERE id = ?"),
-    countChunks: db.prepare("SELECT COUNT(*) AS count FROM chunks"),
+    countChunks: db.prepare("SELECT COALESCE(SUM(chunk_count), 0) AS count FROM files"),
     fileTotals: db.prepare(
       "SELECT COUNT(*) AS total, SUM(CASE WHEN indexed_at IS NOT NULL AND error IS NULL THEN 1 ELSE 0 END) AS done FROM files",
     ),
@@ -289,9 +303,16 @@ async function runOnce(reason: string): Promise<void> {
   if (stopping) return;
   const planned = new Map<string, PlannedFile>();
   for (const { agent, files } of resolutions) {
+    const agentMtimeMs = Date.parse(agent.lastActivityAt ?? agent.updatedAt ?? agent.createdAt) || 0;
     for (const file of files) {
       if (planned.has(file.path)) continue;
-      planned.set(file.path, { path: file.path, kind: file.kind, agentId: agent.id, provider: agent.provider });
+      planned.set(file.path, {
+        path: file.path,
+        kind: file.kind,
+        agentId: agent.id,
+        provider: agent.provider,
+        ...(isAgyFtsPath(file.path) ? { mtimeMs: agentMtimeMs } : {}),
+      });
     }
   }
 
@@ -300,6 +321,9 @@ async function runOnce(reason: string): Promise<void> {
 
   const planItems = [...planned.values()];
   const statted = await mapWithConcurrency(planItems, RESOLVE_CONCURRENCY, async (file) => {
+    if (isAgyFtsPath(file.path)) {
+      return { file, size: 1, mtimeMs: file.mtimeMs ?? 0 };
+    }
     try {
       const info = await stat(file.path);
       return { file, size: info.size, mtimeMs: info.mtimeMs };
@@ -309,6 +333,7 @@ async function runOnce(reason: string): Promise<void> {
   });
   if (stopping) return;
   const jobs: Job[] = [];
+  let filesInserted = false;
   for (const { file, size, mtimeMs } of statted) {
     if (size < 0) continue;
     let row = rows.get(file.path);
@@ -317,23 +342,40 @@ async function runOnce(reason: string): Promise<void> {
       row = sql.selectFileByPath.get(file.path) as unknown as FileRow | undefined;
       if (!row) continue;
       rows.set(file.path, row);
+      filesInserted = true;
     }
     const settled = row.indexed_at !== null && row.error === null;
     if (settled && row.size === size && row.mtime_ms === mtimeMs) continue;
+    if (isAgyFtsPath(file.path)) {
+      jobs.push({ file, row, size, mtimeMs, headHash: "", rebuild: row.byte_offset > 0 });
+      continue;
+    }
     const headHash = await hashHead(file.path, size);
     const rebuild =
       row.byte_offset > 0 && (size < row.byte_offset || (row.head_hash !== "" && headHash !== row.head_hash));
     jobs.push({ file, row, size, mtimeMs, headHash, rebuild });
   }
   rows.clear();
+  if (filesInserted) invalidateFileMetaCache(db);
+
+  const ftsIds = jobs
+    .filter((job) => isAgyFtsPath(job.file.path))
+    .map((job) => agyFtsConversationId(job.file.path));
+  const ftsContentMap = ftsIds.length > 0 ? await readAgyFtsBatch(ftsIds) : new Map<string, AgyFtsChunk[]>();
 
   state = "indexing";
   counters.totalFiles = planned.size;
   let touched = 0;
-  for (const job of jobs) {
+  for (let i = 0; i < jobs.length; i++) {
+    const job = jobs[i]!;
     if (stopping) break;
     try {
-      await indexFile(job);
+      if (isAgyFtsPath(job.file.path)) {
+        await indexAgyFtsFile(job, ftsContentMap.get(agyFtsConversationId(job.file.path)) ?? []);
+        if ((i + 1) % 50 === 0) await yieldToLoop();
+      } else {
+        await indexFile(job);
+      }
       touched += 1;
     } catch (error) {
       const message = describe(error);
@@ -344,17 +386,19 @@ async function runOnce(reason: string): Promise<void> {
         // The failure is already logged.
       }
     }
-    refreshCounters();
+    if ((i + 1) % 20 === 0) refreshCounters();
   }
   if (stopping) return;
 
   state = "housekeeping";
+  let filesDeleted = false;
   db.exec("BEGIN");
   try {
     for (const row of sql.selectFiles.all() as unknown as FileRow[]) {
       if (planned.has(row.path)) continue;
       sql.deleteChunksOfFile.run(row.id);
       sql.deleteFile.run(row.id);
+      filesDeleted = true;
     }
     for (const entry of sql.selectAgents.all() as unknown as { id: string }[]) {
       if (agentIds.has(entry.id)) continue;
@@ -366,6 +410,7 @@ async function runOnce(reason: string): Promise<void> {
     db.exec("ROLLBACK");
     throw error;
   }
+  if (filesDeleted) invalidateFileMetaCache(db);
   refreshCounters();
   if (jobs.length > 0) {
     console.log(
@@ -397,7 +442,7 @@ function metadataDocument(
 function upsertMetadata(agent: AgentRecord, workspace: WorkspaceRecord | null, project: ProjectRecord | null): void {
   if (!handle || !statements) return;
   const doc = metadataDocument(agent, workspace, project);
-  const values = META_COLUMNS.map((column) => doc[column]);
+  const values = META_COLUMNS.map((column) => preprocessFtsText(doc[column]));
   const hash = createHash("sha1").update(JSON.stringify(values)).digest("hex");
   const existing = statements.selectAgentHash.get(agent.id) as { meta_hash: string } | undefined;
   if (existing?.meta_hash === hash) return;
@@ -437,8 +482,57 @@ function mightHoldMessage(line: string, provider: string): boolean {
     case "codex":
       // Codex also mirrors each message into event_msg records; response_item is the canonical one.
       return line.includes('"response_item"');
+    case "agy":
+      return line.includes('"USER_INPUT"') || line.includes('"USER_EXPLICIT"') || line.includes('"PLANNER_RESPONSE"');
     default:
       return true;
+  }
+}
+
+async function indexAgyFtsFile(job: Job, ftsChunks: readonly AgyFtsChunk[]): Promise<void> {
+  if (!handle || !statements) return;
+  const db = handle.db;
+  const sql = statements;
+  const { file, row } = job;
+  let chunkCount = 0;
+
+  db.exec("BEGIN");
+  try {
+    if (job.rebuild) {
+      sql.deleteChunksOfFile.run(row.id);
+      sql.resetFile.run(row.id);
+    }
+    const pushRole = (raw: string, role: "user" | "assistant", lineNumber: number) => {
+      const trimmed = raw.trim();
+      if (!trimmed) return;
+      for (let start = 0; start < trimmed.length; start += CHUNK_TEXT_MAX) {
+        const rawText = trimmed.slice(start, start + CHUNK_TEXT_MAX);
+        const indexedText = preprocessFtsText(rawText);
+        if (!indexedText) continue;
+        sql.insertChunk.run(indexedText, rawText, file.agentId, row.id, lineNumber, 0, role, null);
+        chunkCount += 1;
+      }
+    };
+    for (let i = 0; i < ftsChunks.length; i++) {
+      const chunk = ftsChunks[i]!;
+      const lineNumber = i + 1;
+      pushRole(chunk.userBody, "user", lineNumber);
+      pushRole(chunk.agentBody, "assistant", lineNumber);
+    }
+    sql.finishFile.run(
+      job.size,
+      job.mtimeMs,
+      "",
+      1,
+      ftsChunks.length,
+      chunkCount,
+      new Date().toISOString(),
+      row.id,
+    );
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
   }
 }
 
@@ -474,7 +568,7 @@ async function indexFile(job: Job): Promise<void> {
 
   const insertBatch = () => {
     for (const chunk of batch) {
-      sql.insertChunk.run(chunk.text, file.agentId, row.id, chunk.line, chunk.role, chunk.ts);
+      sql.insertChunk.run(chunk.text, chunk.rawText, file.agentId, row.id, chunk.line, chunk.byteOffset, chunk.role, chunk.ts);
     }
     batch = [];
     batchBytes = 0;
@@ -494,7 +588,7 @@ async function indexFile(job: Job): Promise<void> {
     }
   };
 
-  const handleLine = (raw: Buffer, lineNumber: number) => {
+  const handleLine = (raw: Buffer, lineNumber: number, lineByteOffset: number) => {
     const line = raw.toString("utf8");
     if (!mightHoldMessage(line, file.provider)) return;
     const extracted = classifyLine(line, file.provider);
@@ -508,9 +602,14 @@ async function indexFile(job: Job): Promise<void> {
     ring.push(key);
     if (ring.length > DEDUPE_RING) ring.shift();
     for (let start = 0; start < text.length; start += CHUNK_TEXT_MAX) {
+      const rawText = text.slice(start, start + CHUNK_TEXT_MAX);
+      const indexedText = preprocessFtsText(rawText);
+      if (indexedText.length === 0) continue;
       batch.push({
-        text: text.slice(start, start + CHUNK_TEXT_MAX),
+        text: indexedText,
+        rawText,
         line: lineNumber,
+        byteOffset: lineByteOffset,
         role: extracted.role,
         ts: extracted.timestamp ?? null,
       });
@@ -549,7 +648,7 @@ async function indexFile(job: Job): Promise<void> {
         lineCount += 1;
         if (!dropping) {
           pending.push(view.subarray(start, newline));
-          handleLine(pending.length === 1 ? (pending[0] as Buffer) : Buffer.concat(pending), lineCount);
+          handleLine(pending.length === 1 ? (pending[0] as Buffer) : Buffer.concat(pending), lineCount, offset);
         }
         const lineBytes = pendingBytes + (newline - start) + 1;
         pending = [];

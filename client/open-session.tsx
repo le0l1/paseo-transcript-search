@@ -1,11 +1,11 @@
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
-import { Modal, useToast } from "@getpaseo/plugin/client/ui";
+import { Modal, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { restoreAgent } from "../shared/contracts";
 import { sourceKey } from "../shared/host-model";
-import { shortDate } from "../shared/model";
+import { agyRawConversationId, isAgySession, shortDate } from "../shared/model";
 import type { SessionResult } from "../shared/results";
 import { rpcForHost } from "./federation";
 import { Button, text, type Theme } from "./kit";
@@ -35,10 +35,18 @@ export function useOpenSession(navigation: Navigation, theme: Theme, compact: bo
   });
 
   const open = useCallback((result: SessionResult) => {
+    const rawId = sourceKey(result.key).id;
+    if (isAgySession(result.agent.provider, rawId)) {
+      const conversationId = agyRawConversationId(rawId);
+      void copyText(`agy --resume ${conversationId}`)
+        .then(() => toast.show("Copied AGY resume command", { variant: "success" }))
+        .catch(() => toast.error("Couldn't copy the AGY command."));
+      return;
+    }
     if (!navigation) return;
     if (result.agent.archivedAt) setPending(result);
-    else navigation.openAgent({ agentId: sourceKey(result.key).id, serverId: result.host.id });
-  }, [navigation]);
+    else navigation.openAgent({ agentId: rawId, serverId: result.host.id });
+  }, [navigation, toast]);
 
   const openWorkspace = useCallback((result: SessionResult) => {
     if (!navigation || result.row.synthetic) return;

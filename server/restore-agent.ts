@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
+import { isAgyAgentId } from "./agy";
 import { paseoHome } from "./paseo-home";
 
 const runFile = promisify(execFile);
@@ -11,6 +12,9 @@ const pending = new Map<string, Promise<void>>();
 type PaseoApi = PluginHandlerContext["paseo"];
 
 export function restoreArchivedAgent(agentId: string, paseo: PaseoApi): Promise<void> {
+  if (isAgyAgentId(agentId)) {
+    return Promise.reject(new Error("Antigravity (AGY) sessions are read-only and cannot be restored as Paseo agents."));
+  }
   const existing = pending.get(agentId);
   if (existing) return existing;
   const operation = restore(agentId, paseo).finally(() => pending.delete(agentId));

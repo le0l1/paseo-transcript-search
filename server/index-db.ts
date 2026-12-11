@@ -17,7 +17,7 @@ import { paseoHome } from "./paseo-home";
  * database at another version is deleted and rebuilt from the transcripts, which is the only way
  * a file already consumed to EOF under the old rules gets read again.
  */
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 const LOG_PREFIX = "[agents-history]";
 const BUSY_TIMEOUT_MS = 5_000;
 
@@ -68,13 +68,81 @@ const SCHEMA = [
   )`,
   `CREATE VIRTUAL TABLE IF NOT EXISTS agent_meta USING fts5(
     agent_id UNINDEXED, ${META_COLUMNS.join(", ")},
-    tokenize = 'porter unicode61'
+    tokenize = 'unicode61 remove_diacritics 2',
+    prefix = '2 3'
   )`,
   `CREATE VIRTUAL TABLE IF NOT EXISTS chunks USING fts5(
-    text, agent_id UNINDEXED, file_id UNINDEXED, line UNINDEXED, role UNINDEXED, ts UNINDEXED,
-    tokenize = 'porter unicode61'
+    text, raw_text UNINDEXED, agent_id UNINDEXED, file_id UNINDEXED, line UNINDEXED, byte_offset UNINDEXED, role UNINDEXED, ts UNINDEXED,
+    tokenize = 'unicode61 remove_diacritics 2',
+    prefix = '2 3'
   )`,
 ];
+
+export interface FileMeta {
+  kind: "main" | "subagent";
+  fileName: string;
+  agentId: string;
+}
+
+export interface FileMetaCache {
+  byFileId: Map<number, FileMeta>;
+  searchableAgents: Set<string>;
+}
+
+const fileMetaCaches = new WeakMap<DatabaseSync, FileMetaCache>();
+
+function baseName(path: string): string {
+  return path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1);
+}
+
+export function getFileMetaCache(db: DatabaseSync): FileMetaCache {
+  let cache = fileMetaCaches.get(db);
+  if (cache) return cache;
+  const byFileId = new Map<number, FileMeta>();
+  const searchableAgents = new Set<string>();
+  const rows = db.prepare("SELECT id, agent_id, kind, path FROM files").all() as {
+    id: number;
+    agent_id: string;
+    kind: string;
+    path: string;
+  }[];
+  for (const row of rows) {
+    byFileId.set(Number(row.id), {
+      kind: row.kind === "subagent" ? "subagent" : "main",
+      fileName: baseName(row.path),
+      agentId: row.agent_id,
+    });
+    searchableAgents.add(row.agent_id);
+  }
+  cache = { byFileId, searchableAgents };
+  fileMetaCaches.set(db, cache);
+  return cache;
+}
+
+export function invalidateFileMetaCache(db: DatabaseSync): void {
+  fileMetaCaches.delete(db);
+}
+
+const MAX_LINE_OFFSET_CACHE = 5000;
+const lineByteOffsets = new Map<string, number>();
+
+function lineOffsetKey(agentId: string, fileName: string, lineNumber: number): string {
+  return `${agentId}\u0000${fileName}\u0000${lineNumber}`;
+}
+
+export function rememberLineByteOffset(agentId: string, fileName: string, lineNumber: number, byteOffset: number): void {
+  if (!Number.isFinite(byteOffset) || byteOffset < 0) return;
+  const key = lineOffsetKey(agentId, fileName, lineNumber);
+  if (lineByteOffsets.size >= MAX_LINE_OFFSET_CACHE && !lineByteOffsets.has(key)) {
+    const oldest = lineByteOffsets.keys().next().value;
+    if (oldest !== undefined) lineByteOffsets.delete(oldest);
+  }
+  lineByteOffsets.set(key, byteOffset);
+}
+
+export function getCachedLineByteOffset(agentId: string, fileName: string, lineNumber: number): number | undefined {
+  return lineByteOffsets.get(lineOffsetKey(agentId, fileName, lineNumber));
+}
 
 type SqliteModule = typeof import("node:sqlite");
 

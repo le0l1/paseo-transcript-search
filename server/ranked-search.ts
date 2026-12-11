@@ -1,10 +1,10 @@
+import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { AgentMatch, SearchError, Snippet, SnippetRole, searchHistory } from "../shared/contracts";
 import type { AgentRecord } from "./census";
-import { MARK_END, MARK_START, buildMatchExpression, hasMarker, splitSnippetMarkers, tokenizeQuery } from "./fts-query";
-import type { IndexHandle } from "./index-db";
-import { META_COLUMNS } from "./index-db";
-import { collapseWhitespace } from "./snippets";
+import { MARK_END, MARK_START, buildMatchExpression, hasMarker, tokenizeQuery } from "./fts-query";
+import { type IndexHandle, META_COLUMNS, getFileMetaCache, rememberLineByteOffset } from "./index-db";
+import { type MatchLocator, buildLocator, leadingWindow, windowAround } from "./snippets";
 
 /**
  * Ranked search over the FTS5 index. Two queries run: one over what was said, one over the
@@ -17,23 +17,26 @@ type SearchOutput = RpcOutput<typeof searchHistory>;
 
 /** Most body rows examined per search; a very common word stops here. */
 const BODY_LIMIT = 3000;
+/** Expanded limit when filtering to a strict subset of agents yields few hits. */
+const SCOPED_BODY_LIMIT = 15000;
+const SCOPED_MIN_HITS = 50;
 /** How many of an agent's best chunks contribute to its score. */
 const BODY_TOP = 5;
 const BODY_TAIL_WEIGHT = 0.3;
 const META_WEIGHT = 5.0;
 /** bm25() weights for agent_id (unindexed) then the metadata columns, in table order. */
 const META_COLUMN_WEIGHTS = [0, 6, 5, 4, 4, 4, 2, 1.5, 1.5];
-const SNIPPET_TOKENS = 20;
 const ROLE_RANK: Record<SnippetRole, number> = { user: 0, assistant: 1, tool: 2, other: 3 };
 
 interface BodyRow {
+  raw_text: string;
   agent_id: string;
   file_id: number | string;
   line: number | string;
+  byte_offset: number | string;
   role: string;
   ts: string | null;
   rank: number;
-  snip: string;
 }
 
 interface MetaRow {
@@ -51,24 +54,35 @@ interface AgentScore {
 }
 
 const BODY_SQL = `
-  SELECT agent_id, file_id, line, role, ts, bm25(chunks) AS rank,
-         snippet(chunks, 0, ?3, ?4, '…', ${SNIPPET_TOKENS}) AS snip
+  SELECT raw_text, agent_id, file_id, line, byte_offset, role, ts, rank
   FROM chunks
-  WHERE chunks MATCH ?1 AND agent_id IN (SELECT value FROM json_each(?2))
+  WHERE chunks MATCH ?1
   ORDER BY rank
-  LIMIT ${BODY_LIMIT}`;
+  LIMIT ?2`;
 
 const META_SQL = `
   SELECT agent_id, bm25(agent_meta, ${META_COLUMN_WEIGHTS.join(", ")}) AS rank,
-         ${META_COLUMNS.map((column, index) => `highlight(agent_meta, ${index + 1}, ?3, ?4) AS h_${column}`).join(", ")}
+         ${META_COLUMNS.map((column, index) => `highlight(agent_meta, ${index + 1}, ?2, ?3) AS h_${column}`).join(", ")}
   FROM agent_meta
-  WHERE agent_meta MATCH ?1 AND agent_id IN (SELECT value FROM json_each(?2))`;
+  WHERE agent_meta MATCH ?1`;
 
-const KINDS_SQL = "SELECT id, kind, path FROM files WHERE agent_id IN (SELECT value FROM json_each(?1))";
-const SEARCHABLE_SQL = "SELECT DISTINCT agent_id FROM files WHERE agent_id IN (SELECT value FROM json_each(?1))";
+interface PreparedSearchStatements {
+  body: StatementSync;
+  meta: StatementSync;
+}
 
-function baseName(path: string): string {
-  return path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1);
+const statementCache = new WeakMap<DatabaseSync, PreparedSearchStatements>();
+
+function getPreparedStatements(db: DatabaseSync): PreparedSearchStatements {
+  let cached = statementCache.get(db);
+  if (!cached) {
+    cached = {
+      body: db.prepare(BODY_SQL),
+      meta: db.prepare(META_SQL),
+    };
+    statementCache.set(db, cached);
+  }
+  return cached;
 }
 
 function toRole(value: string): SnippetRole {
@@ -88,6 +102,25 @@ function activityOf(record: AgentRecord | undefined): number {
   return Date.parse(record.lastActivityAt ?? record.updatedAt ?? record.createdAt) || 0;
 }
 
+function buildSnippetLocators(query: string, caseSensitive: boolean): MatchLocator[] {
+  const locators: MatchLocator[] = [buildLocator(query, { regex: false, caseSensitive })];
+  const parts = query.trim().split(/\s+/);
+  if (parts.length > 1) {
+    for (const part of parts) {
+      if (part.length > 0) locators.push(buildLocator(part, { regex: false, caseSensitive }));
+    }
+  }
+  return locators;
+}
+
+function highlightRawText(rawText: string, locators: readonly MatchLocator[]): { before: string; match: string; after: string } {
+  for (const locate of locators) {
+    const hit = locate(rawText);
+    if (hit) return windowAround(rawText, hit.index, hit.length);
+  }
+  return { before: leadingWindow(rawText), match: "", after: "" };
+}
+
 export function rankedSearch(
   input: SearchInput,
   handle: IndexHandle,
@@ -95,7 +128,7 @@ export function rankedSearch(
 ): SearchOutput {
   const startedAt = Date.now();
   const db = handle.db;
-  const ids = JSON.stringify(input.agentIds);
+  const allowedIds = new Set(input.agentIds);
   const terms = tokenizeQuery(input.query);
   const base: SearchOutput = {
     matches: [],
@@ -107,11 +140,15 @@ export function rankedSearch(
   };
 
   try {
-    const searchable = new Set(
-      (db.prepare(SEARCHABLE_SQL).all(ids) as { agent_id: string }[]).map((row) => row.agent_id),
-    );
-    base.searchedAgents = searchable.size;
-    base.unsearchableAgents = input.agentIds.filter((id) => !searchable.has(id));
+    const fileMeta = getFileMetaCache(db);
+    let searchedAgents = 0;
+    const unsearchableAgents: string[] = [];
+    for (const id of input.agentIds) {
+      if (fileMeta.searchableAgents.has(id)) searchedAgents += 1;
+      else unsearchableAgents.push(id);
+    }
+    base.searchedAgents = searchedAgents;
+    base.unsearchableAgents = unsearchableAgents;
 
     const andExpression = buildMatchExpression(terms, { operator: "AND", prefixLast: true });
     const orExpression = buildMatchExpression(terms, { operator: "OR", prefixLast: true });
@@ -123,21 +160,36 @@ export function rankedSearch(
       };
     }
 
-    const bodyStatement = db.prepare(BODY_SQL);
-    let bodyRows = bodyStatement.all(andExpression, ids, MARK_START, MARK_END) as unknown as BodyRow[];
-    let relaxed = false;
-    if (bodyRows.length === 0 && terms.length > 1) {
-      bodyRows = bodyStatement.all(orExpression, ids, MARK_START, MARK_END) as unknown as BodyRow[];
-      relaxed = bodyRows.length > 0;
-    }
-    const metaRows = db.prepare(META_SQL).all(orExpression, ids, MARK_START, MARK_END) as unknown as MetaRow[];
-    const kinds = new Map<number, Snippet["file"]>();
-    const names = new Map<number, string>();
-    for (const row of db.prepare(KINDS_SQL).all(ids) as { id: number; kind: string; path: string }[]) {
-      kinds.set(Number(row.id), row.kind === "subagent" ? "subagent" : "main");
-      names.set(Number(row.id), baseName(row.path));
-    }
+    const { body: bodyStatement, meta: metaStatement } = getPreparedStatements(db);
+    const runBody = (expression: string): { rows: BodyRow[]; truncated: boolean } => {
+      const raw = bodyStatement.all(expression, BODY_LIMIT) as unknown as BodyRow[];
+      let filtered = raw.filter((row) => allowedIds.has(row.agent_id));
+      let limitUsed = BODY_LIMIT;
+      let rawCount = raw.length;
+      if (filtered.length < SCOPED_MIN_HITS && raw.length >= BODY_LIMIT && allowedIds.size < fileMeta.searchableAgents.size) {
+        const expanded = bodyStatement.all(expression, SCOPED_BODY_LIMIT) as unknown as BodyRow[];
+        filtered = expanded.filter((row) => allowedIds.has(row.agent_id));
+        limitUsed = SCOPED_BODY_LIMIT;
+        rawCount = expanded.length;
+      }
+      return { rows: filtered, truncated: rawCount >= limitUsed };
+    };
 
+    let bodyResult = runBody(andExpression);
+    let relaxed = false;
+    if (bodyResult.rows.length === 0 && terms.length > 1) {
+      const orResult = runBody(orExpression);
+      if (orResult.rows.length > 0) {
+        bodyResult = orResult;
+        relaxed = true;
+      }
+    }
+    const bodyRows = bodyResult.rows;
+    const metaRows = (metaStatement.all(orExpression, MARK_START, MARK_END) as unknown as MetaRow[]).filter(
+      (row) => allowedIds.has(row.agent_id),
+    );
+
+    const locators = buildSnippetLocators(input.query, input.caseSensitive);
     const agents = new Map<string, AgentScore>();
     const scoreOf = (agentId: string): AgentScore => {
       let entry = agents.get(agentId);
@@ -154,15 +206,20 @@ export function rankedSearch(
       entry.hitCount += 1;
       if (entry.rels.length < BODY_TOP) entry.rels.push(rel);
       if (entry.snippets.length < input.perAgentLimit) {
-        const parts = splitSnippetMarkers(row.snip);
+        const meta = fileMeta.byFileId.get(Number(row.file_id));
+        const lineNumber = Math.max(1, Number(row.line) || 1);
+        if (meta?.fileName && row.byte_offset !== undefined && row.byte_offset !== null) {
+          rememberLineByteOffset(row.agent_id, meta.fileName, lineNumber, Number(row.byte_offset));
+        }
+        const parts = highlightRawText(row.raw_text ?? "", locators);
         entry.snippets.push({
-          file: kinds.get(Number(row.file_id)) ?? "main",
-          ...(names.has(Number(row.file_id)) ? { fileName: names.get(Number(row.file_id)) } : {}),
-          lineNumber: Math.max(1, Number(row.line) || 1),
+          file: meta?.kind ?? "main",
+          ...(meta?.fileName ? { fileName: meta.fileName } : {}),
+          lineNumber,
           role: toRole(row.role),
-          before: collapseWhitespace(parts.before),
+          before: parts.before,
           match: parts.match,
-          after: collapseWhitespace(parts.after),
+          after: parts.after,
           ...(row.ts ? { timestamp: row.ts } : {}),
           score: rel,
         });
@@ -200,7 +257,7 @@ export function rankedSearch(
       ...base,
       matches,
       durationMs: Date.now() - startedAt,
-      outputTruncated: bodyRows.length >= BODY_LIMIT,
+      outputTruncated: bodyResult.truncated,
       ...(relaxed ? { relaxed } : {}),
     };
   } catch (error) {

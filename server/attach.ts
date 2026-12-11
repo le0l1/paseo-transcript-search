@@ -55,7 +55,7 @@ export async function searchAttachments(rawQuery: string, signal?: AbortSignal):
   } else {
     const matches = new Map<string, AgentMatch>();
     for (let offset = 0; offset < byRecency.length && matches.size < MAX_ITEMS; offset += MAX_SEARCH_AGENTS) {
-      const result = await runSearch({ query, mode: "regex", regex: false, caseSensitive: false, agentIds: byRecency.slice(offset, offset + MAX_SEARCH_AGENTS).map((agent) => agent.id), perAgentLimit: 3 }, signal);
+      const result = await runSearch({ query, mode: "ranked", regex: false, caseSensitive: false, agentIds: byRecency.slice(offset, offset + MAX_SEARCH_AGENTS).map((agent) => agent.id), perAgentLimit: 3 }, signal);
       if (result.error) throw new Error(result.error.message);
       for (const match of result.matches) matches.set(match.agentId, match);
     }

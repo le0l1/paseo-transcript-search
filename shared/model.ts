@@ -85,7 +85,7 @@ export const EMPTY_FILTERS: HistoryFilters = {
   projectIds: new Set(),
   labels: new Set(),
   period: "all",
-  ranked: false,
+  ranked: true,
   regex: false,
   caseSensitive: false,
 };
@@ -139,6 +139,16 @@ export function projectLabel(project: ProjectSummary): string {
 
 export function agentLabel(agent: AgentSummary): string {
   return agent.title?.trim() || "untitled agent";
+}
+
+const AGY_ID_PREFIX = "agy:";
+
+export function isAgySession(provider: string, rawAgentId: string): boolean {
+  return provider === "agy" || rawAgentId.startsWith(AGY_ID_PREFIX);
+}
+
+export function agyRawConversationId(rawAgentId: string): string {
+  return rawAgentId.startsWith(AGY_ID_PREFIX) ? rawAgentId.slice(AGY_ID_PREFIX.length) : rawAgentId;
 }
 
 function baseName(path: string): string {
@@ -413,6 +423,7 @@ export function providerLabel(provider: string): string {
 }
 
 const PROVIDER_LABELS: Record<string, string> = {
+  agy: "Antigravity",
   claude: "Claude",
   codex: "Codex",
   cursor: "Cursor",
