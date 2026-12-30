@@ -1,6 +1,6 @@
-import type { Dirent } from "node:fs";
-import { readFile, readdir, stat } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import type { RpcOutput } from "@getpaseo/plugin";
 import { z } from "zod";
 import type {
@@ -17,19 +17,41 @@ import { paseoHome } from "./paseo-home";
 import { resolveTranscripts } from "./transcripts";
 
 /**
- * The plugin SDK lists only live workspaces and cannot see archived ones, so the census comes
- * from the daemon's own records on disk: the workspace and project registries under
- * `$PASEO_HOME/projects` and one JSON file per agent under `$PASEO_HOME/agents`. Files are
- * re-parsed only when their size or mtime moves.
+ * The plugin SDK lists only live workspaces and cannot see archived ones, so the census reads
+ * the daemon's own records on disk: agents and workspaces from `$PASEO_HOME/paseo.db` (read-only)
+ * and projects from `$PASEO_HOME/projects/projects.json`. Records are re-read only when the file
+ * or WAL size/mtime moves.
  *
- * Agent records carry provider credentials in `persistence.metadata`. The record schema below
- * does not declare that field, so zod strips it at parse time and it never reaches a summary.
- * Raw records are never logged.
+ * Agent records carry provider credentials in `persistence.metadata`. Queries only extract the
+ * non-secret fields declared below and zod validates every record, so credentials never enter
+ * JS memory or reach a summary. Raw records are never logged.
  */
 
 const LOG_PREFIX = "[agents-history]";
 /** How many agents resolve their transcript files at once. */
 const RESOLVE_CONCURRENCY = 16;
+const PASEO_DB_TIMEOUT_MS = 5_000;
+
+type SqliteModule = typeof import("node:sqlite");
+
+interface AgentDbRow {
+  id: string;
+  provider: string;
+  cwd: string;
+  workspace_id: string | null;
+  created_at: string;
+  updated_at: string | null;
+  last_activity_at: string | null;
+  title: string | null;
+  last_status: string | null;
+  archived_at: string | null;
+  internal: number;
+  config_model: string | null;
+  runtime_model: string | null;
+  persistence_provider: string | null;
+  persistence_session_id: string | null;
+  persistence_native_handle: string | null;
+}
 
 const WorkspaceRecordSchema = z.object({
   workspaceId: z.string(),
@@ -92,19 +114,55 @@ interface CachedFile<Value> {
 const AGENT_RECORDS_TTL_MS = 5_000;
 const BUILD_CENSUS_TTL_MS = 2_000;
 
-let workspaceFile: CachedFile<WorkspaceRecord[]> | null = null;
 let projectFile: CachedFile<ProjectRecord[]> | null = null;
-const agentFiles = new Map<string, CachedFile<AgentRecord | null>>();
+let workspaceDbCache: { key: string; value: WorkspaceRecord[] } | null = null;
+let agentDbCache: { key: string; list: AgentRecord[]; map: Map<string, AgentRecord> } | null = null;
 let cachedAgentRecords: { at: number; list: AgentRecord[]; map: Map<string, AgentRecord> } | null = null;
 let cachedCensus: { at: number; value: RpcOutput<typeof listHistory> } | null = null;
 
 export function clearCensusCaches(): void {
-  workspaceFile = null;
   projectFile = null;
-  agentFiles.clear();
+  workspaceDbCache = null;
+  agentDbCache = null;
   cachedAgentRecords = null;
   cachedCensus = null;
   clearAgyCache();
+}
+
+function loadSqlite(): SqliteModule | null {
+  const getBuiltin = (process as { getBuiltinModule?: (id: string) => unknown }).getBuiltinModule;
+  if (typeof getBuiltin !== "function") return null;
+  try {
+    const loaded = getBuiltin.call(process, "node:sqlite") as SqliteModule | undefined;
+    return loaded && typeof loaded.DatabaseSync === "function" ? loaded : null;
+  } catch {
+    return null;
+  }
+}
+
+async function paseoDbVersionKey(dbPath: string): Promise<string | null> {
+  let info: { mtimeMs: number; size: number };
+  try {
+    info = await stat(dbPath);
+  } catch (error) {
+    if (isMissing(error)) return null;
+    throw error;
+  }
+  let walKey = "";
+  try {
+    const walInfo = await stat(`${dbPath}-wal`);
+    walKey = `:${walInfo.mtimeMs}:${walInfo.size}`;
+  } catch {
+    // No -wal file present.
+  }
+  return `${dbPath}:${info.mtimeMs}:${info.size}${walKey}`;
+}
+
+function hasTable(db: DatabaseSync, tableName: string): boolean {
+  const row = db
+    .prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1")
+    .get(tableName) as { found?: number } | undefined;
+  return row?.found === 1;
 }
 
 function isMissing(error: unknown): boolean {
@@ -154,18 +212,43 @@ function parseRecordArray<Schema extends z.ZodType>(
 }
 
 async function readWorkspaces(): Promise<WorkspaceRecord[]> {
-  const path = join(paseoHome(), "projects", "workspaces.json");
+  const sqlite = loadSqlite();
+  if (!sqlite) return [];
+  const dbPath = join(paseoHome(), "paseo.db");
+  const key = await paseoDbVersionKey(dbPath);
+  if (!key) return [];
+  if (workspaceDbCache?.key === key) return workspaceDbCache.value;
+
+  let db: DatabaseSync | null = null;
   try {
-    workspaceFile = await readCachedJson(
-      path,
-      workspaceFile,
-      parseRecordArray(WorkspaceRecordSchema, "workspaces.json"),
-    );
+    db = new sqlite.DatabaseSync(dbPath, { readOnly: true, timeout: PASEO_DB_TIMEOUT_MS });
+    if (!hasTable(db, "workspaces")) return [];
+    const rows = db.prepare("SELECT record_json FROM workspaces").all() as { record_json: string }[];
+    const records: WorkspaceRecord[] = [];
+    for (const row of rows) {
+      try {
+        const parsed = WorkspaceRecordSchema.safeParse(JSON.parse(row.record_json));
+        if (parsed.success) records.push(parsed.data);
+        else console.warn(`${LOG_PREFIX} ignoring invalid workspace record in paseo.db`);
+      } catch {
+        console.warn(`${LOG_PREFIX} ignoring malformed workspace json in paseo.db`);
+      }
+    }
+    workspaceDbCache = { key, value: records };
+    return records;
   } catch (error) {
-    if (!workspaceFile) throw error;
-    console.warn(`${LOG_PREFIX} could not re-read workspaces.json; keeping the last copy`);
+    if (workspaceDbCache) {
+      console.warn(`${LOG_PREFIX} could not re-read workspaces from paseo.db; keeping the last copy`);
+      return workspaceDbCache.value;
+    }
+    throw error;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // Ignore close error.
+    }
   }
-  return workspaceFile?.value ?? [];
 }
 
 async function readProjects(): Promise<ProjectRecord[]> {
@@ -183,60 +266,110 @@ async function readProjects(): Promise<ProjectRecord[]> {
   return projectFile?.value ?? [];
 }
 
-function parseAgent(fileName: string): (raw: unknown) => AgentRecord | null {
-  return (raw) => {
-    const parsed = AgentRecordSchema.safeParse(raw);
-    if (parsed.success) return parsed.data;
-    console.warn(`${LOG_PREFIX} ignoring invalid agent record ${fileName}`);
-    return null;
-  };
-}
-
-async function listDirectory(path: string): Promise<Dirent[]> {
-  try {
-    return await readdir(path, { withFileTypes: true });
-  } catch (error) {
-    if (isMissing(error)) return [];
-    throw error;
-  }
-}
-
-/** Every stored agent record, archived ones included, internal ones excluded. */
+/** Every stored agent record in paseo.db, archived ones included, internal ones excluded. */
 export async function loadAgentRecords(): Promise<AgentRecord[]> {
   if (cachedAgentRecords && Date.now() - cachedAgentRecords.at < AGENT_RECORDS_TTL_MS) {
     return cachedAgentRecords.list;
   }
-  const root = join(paseoHome(), "agents");
-  const seen = new Set<string>();
-  const records: AgentRecord[] = [];
-  for (const directory of await listDirectory(root)) {
-    if (!directory.isDirectory()) continue;
-    const directoryPath = join(root, directory.name);
-    for (const entry of await listDirectory(directoryPath)) {
-      if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
-      const path = join(directoryPath, entry.name);
-      seen.add(path);
-      let cached: CachedFile<AgentRecord | null> | null;
-      try {
-        cached = await readCachedJson(path, agentFiles.get(path), parseAgent(entry.name));
-      } catch {
-        console.warn(`${LOG_PREFIX} could not read agent record ${entry.name}`);
-        cached = agentFiles.get(path) ?? null;
-      }
-      if (!cached) {
-        agentFiles.delete(path);
-        continue;
-      }
-      agentFiles.set(path, cached);
-      if (cached.value && !cached.value.internal) records.push(cached.value);
+  const sqlite = loadSqlite();
+  if (!sqlite) {
+    const map = new Map<string, AgentRecord>();
+    cachedAgentRecords = { at: Date.now(), list: [], map };
+    return [];
+  }
+  const dbPath = join(paseoHome(), "paseo.db");
+  const key = await paseoDbVersionKey(dbPath);
+  if (!key) {
+    const map = new Map<string, AgentRecord>();
+    cachedAgentRecords = { at: Date.now(), list: [], map };
+    return [];
+  }
+  if (agentDbCache?.key === key) {
+    cachedAgentRecords = { at: Date.now(), list: agentDbCache.list, map: agentDbCache.map };
+    return agentDbCache.list;
+  }
+
+  let db: DatabaseSync | null = null;
+  try {
+    db = new sqlite.DatabaseSync(dbPath, { readOnly: true, timeout: PASEO_DB_TIMEOUT_MS });
+    if (!hasTable(db, "agents")) {
+      const map = new Map<string, AgentRecord>();
+      cachedAgentRecords = { at: Date.now(), list: [], map };
+      return [];
+    }
+    const rows = db
+      .prepare(
+        `SELECT
+           id,
+           provider,
+           cwd,
+           workspace_id,
+           created_at,
+           updated_at,
+           last_activity_at,
+           title,
+           last_status,
+           archived_at,
+           internal,
+           json_extract(record_json, '$.config.model') AS config_model,
+           json_extract(record_json, '$.runtimeInfo.model') AS runtime_model,
+           json_extract(record_json, '$.persistence.provider') AS persistence_provider,
+           json_extract(record_json, '$.persistence.sessionId') AS persistence_session_id,
+           json_extract(record_json, '$.persistence.nativeHandle') AS persistence_native_handle
+         FROM agents
+         WHERE internal = 0`,
+      )
+      .all() as unknown as AgentDbRow[];
+
+    const records: AgentRecord[] = [];
+    for (const row of rows) {
+      const hasPersistence =
+        row.persistence_provider !== null ||
+        row.persistence_session_id !== null ||
+        row.persistence_native_handle !== null;
+      const parsed = AgentRecordSchema.safeParse({
+        id: row.id,
+        provider: row.provider,
+        cwd: row.cwd,
+        workspaceId: row.workspace_id,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+        lastActivityAt: row.last_activity_at,
+        title: row.title,
+        lastStatus: row.last_status,
+        archivedAt: row.archived_at,
+        internal: Boolean(row.internal),
+        ...(typeof row.config_model === "string" ? { config: { model: row.config_model } } : {}),
+        ...(typeof row.runtime_model === "string" ? { runtimeInfo: { model: row.runtime_model } } : {}),
+        persistence: hasPersistence
+          ? {
+              ...(typeof row.persistence_provider === "string" ? { provider: row.persistence_provider } : {}),
+              sessionId: typeof row.persistence_session_id === "string" ? row.persistence_session_id : null,
+              nativeHandle: typeof row.persistence_native_handle === "string" ? row.persistence_native_handle : null,
+            }
+          : null,
+      });
+      if (parsed.success && !parsed.data.internal) records.push(parsed.data);
+      else console.warn(`${LOG_PREFIX} ignoring invalid agent record ${row.id} in paseo.db`);
+    }
+    const map = new Map(records.map((record) => [record.id, record] as const));
+    agentDbCache = { key, list: records, map };
+    cachedAgentRecords = { at: Date.now(), list: records, map };
+    return records;
+  } catch (error) {
+    if (agentDbCache) {
+      console.warn(`${LOG_PREFIX} could not re-read agents from paseo.db; keeping the last copy`);
+      cachedAgentRecords = { at: Date.now(), list: agentDbCache.list, map: agentDbCache.map };
+      return agentDbCache.list;
+    }
+    throw error;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // Ignore close error.
     }
   }
-  for (const path of [...agentFiles.keys()]) {
-    if (!seen.has(path)) agentFiles.delete(path);
-  }
-  const map = new Map(records.map((record) => [record.id, record] as const));
-  cachedAgentRecords = { at: Date.now(), list: records, map };
-  return records;
 }
 
 export async function loadAgentRecordsMap(): Promise<ReadonlyMap<string, AgentRecord>> {

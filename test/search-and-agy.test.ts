@@ -331,24 +331,37 @@ describe("AGY conversations_fts historical fallback", () => {
     );
     db.close();
 
-    const agentDir = join(paseoDir, "agents", "slot-1");
-    mkdirSync(agentDir, { recursive: true });
-    writeFileSync(
-      join(agentDir, `${paseoId}.json`),
-      JSON.stringify({
-        id: paseoId,
+    const paseoDb = new DatabaseSync(join(paseoDir, "paseo.db"));
+    paseoDb.exec(`
+      CREATE TABLE agents (
+        id TEXT PRIMARY KEY, provider TEXT NOT NULL, cwd TEXT NOT NULL, workspace_id TEXT,
+        title TEXT, last_status TEXT NOT NULL, internal INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_activity_at TEXT, archived_at TEXT,
+        record_json TEXT NOT NULL
+      );
+      CREATE TABLE workspaces (
+        workspace_id TEXT PRIMARY KEY, project_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        archived_at TEXT, record_json TEXT NOT NULL
+      );
+    `);
+    const paseoRec = {
+      id: paseoId,
+      provider: "antigravity",
+      cwd: "/Users/test/repo",
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      lastActivityAt: nowIso,
+      title: "历史会话搜索",
+      lastStatus: "idle",
+      persistence: {
         provider: "antigravity",
-        cwd: "/Users/test/repo",
-        createdAt: nowIso,
-        lastActivityAt: nowIso,
-        title: "历史会话搜索",
-        persistence: {
-          provider: "antigravity",
-          sessionId: 'plugin:{"version":1,"data":{"sessionId":"hist-1"}}',
-        },
-      }),
-      "utf8",
-    );
+        sessionId: 'plugin:{"version":1,"data":{"sessionId":"hist-1"}}',
+      },
+    };
+    paseoDb
+      .prepare("INSERT INTO agents VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(paseoRec.id, paseoRec.provider, paseoRec.cwd, null, paseoRec.title, paseoRec.lastStatus, 0, paseoRec.createdAt, paseoRec.updatedAt, paseoRec.lastActivityAt, null, JSON.stringify(paseoRec));
+    paseoDb.close();
 
     // 1. Census includes only Paseo-managed sessions (no external agy:*), and marks antigravity searchable via conversations_fts
     const census = await buildCensus();
@@ -417,32 +430,26 @@ describe("AGY conversations_fts historical fallback", () => {
     const recentIso = new Date(now - 2 * 24 * 60 * 60 * 1000).toISOString();
     const oldIso = new Date(now - 30 * 24 * 60 * 60 * 1000).toISOString();
 
-    const agentDir = join(paseoDir, "agents", "slot-1");
-    mkdirSync(agentDir, { recursive: true });
-    writeFileSync(
-      join(agentDir, "recent-1.json"),
-      JSON.stringify({
-        id: "recent-1",
-        provider: "antigravity",
-        cwd: "/Users/test/repo",
-        createdAt: recentIso,
-        lastActivityAt: recentIso,
-        title: "Recent Session",
-      }),
-      "utf8",
-    );
-    writeFileSync(
-      join(agentDir, "old-1.json"),
-      JSON.stringify({
-        id: "old-1",
-        provider: "antigravity",
-        cwd: "/Users/test/repo",
-        createdAt: oldIso,
-        lastActivityAt: oldIso,
-        title: "Old Session",
-      }),
-      "utf8",
-    );
+    const paseoDb = new DatabaseSync(join(paseoDir, "paseo.db"));
+    paseoDb.exec(`
+      CREATE TABLE agents (
+        id TEXT PRIMARY KEY, provider TEXT NOT NULL, cwd TEXT NOT NULL, workspace_id TEXT,
+        title TEXT, last_status TEXT NOT NULL, internal INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_activity_at TEXT, archived_at TEXT,
+        record_json TEXT NOT NULL
+      );
+      CREATE TABLE workspaces (
+        workspace_id TEXT PRIMARY KEY, project_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        archived_at TEXT, record_json TEXT NOT NULL
+      );
+    `);
+    const insertAgent = paseoDb.prepare("INSERT INTO agents VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+    const recentRec = { id: "recent-1", provider: "antigravity", cwd: "/Users/test/repo", createdAt: recentIso, updatedAt: recentIso, lastActivityAt: recentIso, title: "Recent Session", lastStatus: "idle" };
+    const oldRec = { id: "old-1", provider: "antigravity", cwd: "/Users/test/repo", createdAt: oldIso, updatedAt: oldIso, lastActivityAt: oldIso, title: "Old Session", lastStatus: "idle" };
+    for (const rec of [recentRec, oldRec]) {
+      insertAgent.run(rec.id, rec.provider, rec.cwd, null, rec.title, rec.lastStatus, 0, rec.createdAt, rec.updatedAt, rec.lastActivityAt, null, JSON.stringify(rec));
+    }
+    paseoDb.close();
 
     const weekCensus = await buildCensus({ period: "7d" });
     assert.deepEqual(
@@ -594,24 +601,37 @@ describe("Paseo antigravity ownership migration & Paseo-only census", () => {
     closeIndex(opened.handle);
 
     // Create Paseo antigravity agent record claiming conv-shared-123
-    const agentDir = join(paseoDir, "agents", "slot-1");
-    mkdirSync(agentDir, { recursive: true });
-    writeFileSync(
-      join(agentDir, `${paseoId}.json`),
-      JSON.stringify({
-        id: paseoId,
+    const paseoDb = new DatabaseSync(join(paseoDir, "paseo.db"));
+    paseoDb.exec(`
+      CREATE TABLE agents (
+        id TEXT PRIMARY KEY, provider TEXT NOT NULL, cwd TEXT NOT NULL, workspace_id TEXT,
+        title TEXT, last_status TEXT NOT NULL, internal INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_activity_at TEXT, archived_at TEXT,
+        record_json TEXT NOT NULL
+      );
+      CREATE TABLE workspaces (
+        workspace_id TEXT PRIMARY KEY, project_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        archived_at TEXT, record_json TEXT NOT NULL
+      );
+    `);
+    const dedupeRec = {
+      id: paseoId,
+      provider: "antigravity",
+      cwd: "/Users/test/repo",
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      lastActivityAt: nowIso,
+      title: "Shared Antigravity Session",
+      lastStatus: "idle",
+      persistence: {
         provider: "antigravity",
-        cwd: "/Users/test/repo",
-        createdAt: nowIso,
-        lastActivityAt: nowIso,
-        title: "Shared Antigravity Session",
-        persistence: {
-          provider: "antigravity",
-          sessionId: `plugin:${JSON.stringify({ version: 1, data: { conversationId: convId } })}`,
-        },
-      }),
-      "utf8",
-    );
+        sessionId: `plugin:${JSON.stringify({ version: 1, data: { conversationId: convId } })}`,
+      },
+    };
+    paseoDb
+      .prepare("INSERT INTO agents VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(dedupeRec.id, dedupeRec.provider, dedupeRec.cwd, null, dedupeRec.title, dedupeRec.lastStatus, 0, dedupeRec.createdAt, dedupeRec.updatedAt, dedupeRec.lastActivityAt, null, JSON.stringify(dedupeRec));
+    paseoDb.close();
 
     // 1. Census keeps ONLY Paseo-managed sessions (no external agy:* sessions)
     const census = await buildCensus();

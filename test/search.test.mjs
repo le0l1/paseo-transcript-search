@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 const require = createRequire(import.meta.url);
 async function load(entry) {
@@ -25,15 +26,36 @@ test("literal and regex searches find active, archived, Codex, and Claude subage
   let cleanup;
   try {
     const ids = ["active", "archived", "codex", "missing"];
-    for (const id of ids) await json(join(process.env.PASEO_HOME, "agents", "bucket", `${id}.json`), {
-      id, provider: id === "codex" ? "codex" : "claude", cwd: "/fixture", workspaceId: "workspace-1",
-      title: id, createdAt: "2026-10-01T00:00:00Z", lastStatus: "idle",
-      ...(id === "archived" ? { archivedAt: "2026-10-02T00:00:00Z" } : {}),
-      persistence: { sessionId: id, metadata: { credential: "MUST-NOT-RETURN" } },
-    });
-    await json(join(process.env.PASEO_HOME, "agents", "bucket", "no-session.json"), { id: "no-session", provider: "claude", cwd: "/fixture", createdAt: "2026-10-01T00:00:00Z", persistence: null });
+    await mkdir(process.env.PASEO_HOME, { recursive: true });
+    const paseoDb = new DatabaseSync(join(process.env.PASEO_HOME, "paseo.db"));
+    paseoDb.exec(`
+      CREATE TABLE agents (
+        id TEXT PRIMARY KEY, provider TEXT NOT NULL, cwd TEXT NOT NULL, workspace_id TEXT,
+        title TEXT, last_status TEXT NOT NULL, internal INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_activity_at TEXT, archived_at TEXT,
+        record_json TEXT NOT NULL
+      );
+      CREATE TABLE workspaces (
+        workspace_id TEXT PRIMARY KEY, project_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        archived_at TEXT, record_json TEXT NOT NULL
+      );
+    `);
+    const insertAgent = paseoDb.prepare("INSERT INTO agents VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+    for (const id of ids) {
+      const rec = {
+        id, provider: id === "codex" ? "codex" : "claude", cwd: "/fixture", workspaceId: "workspace-1",
+        title: id, createdAt: "2026-10-01T00:00:00Z", updatedAt: "2026-10-01T00:00:00Z", lastStatus: "idle",
+        ...(id === "archived" ? { archivedAt: "2026-10-02T00:00:00Z" } : {}),
+        persistence: { sessionId: id, metadata: { credential: "MUST-NOT-RETURN" } },
+      };
+      insertAgent.run(rec.id, rec.provider, rec.cwd, rec.workspaceId, rec.title, rec.lastStatus, 0, rec.createdAt, rec.updatedAt, null, rec.archivedAt ?? null, JSON.stringify(rec));
+    }
+    const noSession = { id: "no-session", provider: "claude", cwd: "/fixture", createdAt: "2026-10-01T00:00:00Z", updatedAt: "2026-10-01T00:00:00Z", lastStatus: "idle", persistence: null };
+    insertAgent.run(noSession.id, noSession.provider, noSession.cwd, null, null, noSession.lastStatus, 0, noSession.createdAt, noSession.updatedAt, null, null, JSON.stringify(noSession));
+    const ws = { workspaceId: "workspace-1", cwd: "/fixture" };
+    paseoDb.prepare("INSERT INTO workspaces VALUES (?, ?, ?, ?, ?, ?)").run(ws.workspaceId, null, "2026-10-01T00:00:00Z", "2026-10-01T00:00:00Z", null, JSON.stringify(ws));
+    paseoDb.close();
     await json(join(process.env.PASEO_HOME, "projects", "projects.json"), []);
-    await json(join(process.env.PASEO_HOME, "projects", "workspaces.json"), [{ workspaceId: "workspace-1", cwd: "/fixture" }]);
     const project = join(process.env.CLAUDE_CONFIG_DIR, "projects", "-fixture");
     await line(join(project, "active.jsonl"), { type: "user", message: { role: "user", content: "literal a.b UNIQUE NEEDLE" } });
     await line(join(project, "archived.jsonl"), { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "unique needle in old session" }] } });
